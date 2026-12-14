@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/forge-core",
+    "crates/forge-tools",
+    "crates/forge-runtime",
+    "crates/forge-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "FORGE MINI: a small Rust runtime that executes tools for AI agents"
+
+[workspace.dependencies]
+# Internal crates
+forge-core = { path = "crates/forge-core" }
+forge-tools = { path = "crates/forge-tools" }
+forge-runtime = { path = "crates/forge-runtime" }
+
+# External crates. Tokio features are chosen per crate, so the shared
+# declaration turns everything off.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+# The whole project is safe Rust. `forbid` cannot be overridden by `#[allow]`.
+unsafe_code = "forbid"

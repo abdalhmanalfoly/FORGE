@@ -1,0 +1,23 @@
+{
+  "name": "inspect-project",
+  "description": "List the workspace, run a calculation and read the README as three independent operations.",
+  "mode": "concurrent",
+  "timeout_ms": 10000,
+  "operations": [
+    {
+      "id": "list-workspace",
+      "tool": "list_files",
+      "input": { "path": "." }
+    },
+    {
+      "id": "multiply",
+      "tool": "calculator",
+      "input": { "operation": "multiply", "a": 10, "b": 5 }
+    },
+    {
+      "id": "read-readme",
+      "tool": "read_file",
+      "input": { "path": "README.md" }
+    }
+  ]
+}

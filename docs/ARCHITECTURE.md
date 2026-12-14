@@ -1,0 +1,119 @@
+# Architecture
+
+## Crate graph
+
+```text
+forge-cli ──► forge-runtime ──► forge-core
+    │                              ▲
+    └──────► forge-tools ──────────┘
+```
+
+* `forge-core` has no async runtime and no I/O. It defines the vocabulary.
+* `forge-runtime` depends only on `forge-core`. It cannot name a concrete tool.
+  (`forge-tools` is a *dev*-dependency for tests only.)
+* `forge-tools` depends only on `forge-core`. It cannot see the engine.
+* `forge-cli` is the composition root: it builds a `ToolRegistry`, registers the
+  tools according to flags, and hands it to the engine.
+
+This is what lets you add a tool without modifying the engine: the tool
+implements `TypedTool` (or `Tool`) and is passed to `register`.
+
+## Data flow of `forge run task.json`
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as forge-cli
+    participant E as ForgeEngine
+    participant S as Scheduler
+    participant X as executor
+    participant T as Tool
+    U->>C: forge run task.json
+    C->>C: read file, Task::from_json (defaults, unknown fields rejected)
+    C->>C: build_engine (workspace, permissions, shell policy, tools)
+    C->>E: run_with_cancel(&mut task, token)
+    E->>E: validate(): shape, tools, permissions, Tool::validate_input
+    alt any issue
+        E-->>C: Err(Rejected(issues)), task = Failed, nothing ran
+    else valid
+        E->>E: task: Pending → Running
+        E->>S: run(jobs, mode, permissions, deadline, token)
+        loop while jobs remain, up to the concurrency limit
+            S->>X: spawn execute_one(job)
+            X->>X: re-check permissions
+            X->>T: execute(input).await
+            T-->>X: Result<Value, ToolError>
+            X-->>S: ToolResult (errors become data)
+        end
+        S-->>E: BatchOutcome (one result per job, in order)
+        E->>E: task → Completed / Failed / Cancelled
+        E-->>C: ExecutionReport
+    end
+    C-->>U: text or JSON, exit code 0/1
+```
+
+### The steps in the code
+
+| Step | Where |
+|---|---|
+| Parse | `Task::from_json` (`forge-core/src/task.rs`) |
+| Validate | `ForgeEngine::validate` (`forge-runtime/src/engine.rs`) |
+| Resolve tools | `ToolRegistry::get`, `ForgeEngine::prepare_jobs` |
+| Check permissions | `validate` (pre-flight) and `executor::execute_one` (re-check) |
+| Schedule | `Scheduler::run` → `run_bounded` (`scheduler.rs`) |
+| Execute | `executor::execute_one` |
+| Collect / report | `BatchOutcome`, `ExecutionReport::new` |
+
+## Task state machine
+
+```text
+Pending ──► Running ──► Completed
+   │           ├──────► Failed
+   │           └──────► Cancelled
+   ├──► Failed      (rejected by validation)
+   └──► Cancelled
+```
+
+`TaskStatus::can_transition_to` is the only definition of legal transitions and
+`Task::transition` is the only way the engine changes status. Terminal states
+never change, so a finished task cannot be run twice.
+
+## Scheduling policy
+
+The policy is data, not an accident (`ExecutionPolicy`):
+
+| Mode | `limit` | `fail_fast` |
+|---|---|---|
+| `sequential` | 1 | yes: later operations are reported as "skipped" |
+| `concurrent` | `--max-concurrency` | no: every operation runs |
+
+Implementation: a `tokio::task::JoinSet` that is refilled only while
+`len() < limit`, so at most `limit` Tokio tasks exist. A `select!` waits for
+(in priority order) cancellation, the task deadline, or the next finished job.
+On cancellation or deadline the set is shut down: unfinished tool futures are
+dropped, and `kill_on_drop` kills shell children. Every submitted job always has
+exactly one entry in the report, in operation order; unfinished jobs are
+reported as failed with an explanatory message.
+
+Panics inside a tool are caught at the task boundary (`JoinError::is_panic`) and
+reported as a failed operation.
+
+## Error model
+
+| Layer | Type | Behaviour |
+|---|---|---|
+| inside a tool | `ToolError` | converted by `execute_one` into `ToolResult { success: false, error }` |
+| runtime pre-flight | `ForgeError::Rejected(Vec<ForgeError>)` | returned as `Err`; nothing executes |
+| task-level | `ExecutionReport.error` | set on timeout or cancellation |
+| CLI | `CliError` | exit code 2 |
+
+A failing tool never hides the results of other tools.
+
+## Extension points
+
+* **New tool:** implement `TypedTool` (`NAME`, `DESCRIPTION`, `PERMISSIONS`,
+  `Input`, `Output`, `run`; optionally `check`) and register it.
+* **New permission:** add a variant to `Permission` and declare it on tools.
+* **Future LLM front end:** produce a `Task` (JSON) and call `ForgeEngine::run`.
+  The engine already validates tool names, inputs and permissions, which is
+  exactly what untrusted model output requires.

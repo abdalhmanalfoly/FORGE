@@ -1,0 +1,621 @@
+//! Integration tests for the engine, scheduler and registry.
+//!
+//! Timing-sensitive tests use Tokio's **paused clock** (`start_paused = true`):
+//! virtual time advances instantly whenever every task is idle, so a "100 ms"
+//! sleep costs no real time and the assertions below are exact and
+//! deterministic rather than "roughly, on a quiet machine".
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use forge_core::{
+    ExecutionMode, ForgeError, Operation, Permission, PermissionSet, Task, TaskStatus, ToolError,
+    TypedTool,
+};
+use forge_runtime::{CancellationToken, EngineConfig, ForgeEngine, ToolRegistry, executor};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+// ---------------------------------------------------------------------------
+// Test tools
+// ---------------------------------------------------------------------------
+
+/// Shared counters so tests can observe what the scheduler did.
+#[derive(Clone, Default)]
+struct Probe {
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+}
+
+impl Probe {
+    fn max(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Deserialize)]
+struct SleepInput {
+    millis: u64,
+}
+
+/// Sleeps on Tokio's clock and records how many sleeps overlap.
+struct SleepTool(Probe);
+
+impl TypedTool for SleepTool {
+    const NAME: &'static str = "sleep";
+    const DESCRIPTION: &'static str = "Sleeps";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = SleepInput;
+    type Output = u64;
+
+    async fn run(&self, input: SleepInput) -> Result<u64, ToolError> {
+        let probe = &self.0;
+        probe.started.fetch_add(1, Ordering::SeqCst);
+        let now = probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        probe.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(input.millis)).await;
+        probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(input.millis)
+    }
+}
+
+/// Always fails with a typed error.
+struct FailTool;
+
+impl TypedTool for FailTool {
+    const NAME: &'static str = "fail";
+    const DESCRIPTION: &'static str = "Always fails";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = Value;
+    type Output = Value;
+
+    async fn run(&self, _input: Value) -> Result<Value, ToolError> {
+        Err(ToolError::InvalidInput("deliberate failure".into()))
+    }
+}
+
+/// Panics, to prove panics are isolated.
+struct PanicTool;
+
+impl TypedTool for PanicTool {
+    const NAME: &'static str = "panic";
+    const DESCRIPTION: &'static str = "Panics";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = Value;
+    type Output = Value;
+
+    async fn run(&self, _input: Value) -> Result<Value, ToolError> {
+        panic!("deliberate panic from PanicTool");
+    }
+}
+
+/// Needs a permission the default configuration does not grant.
+struct WriteTool(Probe);
+
+impl TypedTool for WriteTool {
+    const NAME: &'static str = "write";
+    const DESCRIPTION: &'static str = "Pretends to write";
+    const PERMISSIONS: &'static [Permission] = &[Permission::FilesystemWrite];
+    type Input = Value;
+    type Output = Value;
+
+    async fn run(&self, _input: Value) -> Result<Value, ToolError> {
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        Ok(json!("written"))
+    }
+}
+
+fn engine_with(max_concurrency: usize, permissions: PermissionSet) -> (ForgeEngine, Probe) {
+    let probe = Probe::default();
+    let mut registry = ToolRegistry::new();
+    registry.register(SleepTool(probe.clone())).unwrap();
+    registry.register(FailTool).unwrap();
+    registry.register(PanicTool).unwrap();
+    registry.register(WriteTool(probe.clone())).unwrap();
+    let engine = ForgeEngine::new(
+        registry,
+        EngineConfig {
+            permissions,
+            max_concurrency,
+        },
+    );
+    (engine, probe)
+}
+
+fn engine(max_concurrency: usize) -> (ForgeEngine, Probe) {
+    engine_with(max_concurrency, PermissionSet::default())
+}
+
+fn sleeps(count: usize, millis: u64, mode: ExecutionMode) -> Task {
+    let operations = (0..count)
+        .map(|_| Operation::new("sleep", json!({ "millis": millis })))
+        .collect();
+    Task::new("sleeps", operations).with_mode(mode)
+}
+
+// ---------------------------------------------------------------------------
+// Registration and lookup
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tools_can_be_registered_and_listed_in_name_order() {
+    let (engine, _) = engine(2);
+    let names: Vec<_> = engine
+        .registry()
+        .iter()
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert_eq!(names, ["fail", "panic", "sleep", "write"]);
+    assert_eq!(engine.registry().len(), 4);
+    assert!(!engine.registry().is_empty());
+    assert!(engine.registry().get("sleep").is_some());
+    assert!(engine.registry().get("nope").is_none());
+}
+
+#[test]
+fn duplicate_registration_is_rejected_and_keeps_the_original() {
+    let (mut engine, _) = engine(2);
+    let err = engine.register(FailTool).unwrap_err();
+    assert!(matches!(err, ForgeError::DuplicateTool(name) if name == "fail"));
+    assert_eq!(engine.registry().len(), 4);
+}
+
+#[test]
+fn tools_can_be_added_after_the_engine_is_built() {
+    let mut engine = ForgeEngine::new(ToolRegistry::new(), EngineConfig::default());
+    assert!(engine.registry().is_empty());
+    engine.register(FailTool).unwrap();
+    assert_eq!(engine.registry().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Validation and rejection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unknown_tool_is_rejected_before_execution() {
+    let (engine, probe) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1})),
+            Operation::new("does_not_exist", Value::Null),
+        ],
+    );
+    let issues = engine.validate(&task);
+    assert!(
+        matches!(issues.as_slice(), [ForgeError::UnknownTool(name)] if name == "does_not_exist"),
+        "{issues:?}"
+    );
+
+    let err = engine.run(&mut task).await.unwrap_err();
+    assert!(matches!(err, ForgeError::Rejected(_)), "{err}");
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(probe.started(), 0, "nothing may run when validation fails");
+}
+
+#[tokio::test]
+async fn unauthorised_tool_is_rejected_before_execution() {
+    let (engine, probe) = engine(2); // read-only by default
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1})),
+            Operation::new("write", Value::Null),
+        ],
+    );
+    let issues = engine.validate(&task);
+    assert!(
+        matches!(
+            issues.as_slice(),
+            [ForgeError::PermissionDenied { tool, missing }]
+                if tool == "write" && missing == &[Permission::FilesystemWrite]
+        ),
+        "{issues:?}"
+    );
+
+    let err = engine.run(&mut task).await.unwrap_err();
+    assert!(matches!(err, ForgeError::Rejected(_)), "{err}");
+    assert!(err.to_string().contains("filesystem_write"), "{err}");
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(
+        probe.started(),
+        0,
+        "the allowed `sleep` must not run either"
+    );
+}
+
+#[tokio::test]
+async fn granting_the_permission_allows_the_same_task() {
+    let mut permissions = PermissionSet::default();
+    permissions.grant(Permission::FilesystemWrite);
+    let (engine, probe) = engine_with(2, permissions);
+    let mut task = Task::new("t", vec![Operation::new("write", Value::Null)]);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    assert_eq!(probe.started(), 1);
+}
+
+#[tokio::test]
+async fn executor_rechecks_permissions_on_its_own() {
+    // Defence in depth: even if the engine's validation were bypassed, the
+    // executor refuses to run a tool whose permissions are not granted.
+    let probe = Probe::default();
+    let tool = WriteTool(probe.clone());
+    let result = executor::execute_one("op-1", &tool, Value::Null, &PermissionSet::none()).await;
+    assert!(!result.success);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("filesystem_write")
+    );
+    assert_eq!(probe.started(), 0);
+}
+
+#[test]
+fn validation_reports_every_problem_at_once() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "  ",
+        vec![
+            Operation::new("sleep", json!({"millis": "not a number"})).with_id("dup"),
+            Operation::new("nope", Value::Null).with_id("dup"),
+        ],
+    );
+    task.timeout_ms = 0;
+    let text: Vec<String> = engine
+        .validate(&task)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let all = text.join("\n");
+    assert!(all.contains("task name must not be empty"), "{all}");
+    assert!(all.contains("timeout_ms"), "{all}");
+    assert!(all.contains("duplicate operation id 'dup'"), "{all}");
+    assert!(all.contains("invalid input"), "{all}");
+    assert!(all.contains("unknown tool 'nope'"), "{all}");
+}
+
+#[test]
+fn an_empty_task_is_invalid() {
+    let (engine, _) = engine(2);
+    let task = Task::new("empty", vec![]);
+    let all: String = engine
+        .validate(&task)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(all.contains("at least one operation"), "{all}");
+}
+
+// ---------------------------------------------------------------------------
+// Status transitions
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn successful_task_goes_pending_to_completed() {
+    let (engine, _) = engine(2);
+    let mut task = sleeps(2, 10, ExecutionMode::Sequential);
+    assert_eq!(task.status, TaskStatus::Pending);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(report.status, TaskStatus::Completed);
+    assert_eq!(report.summary.succeeded, 2);
+    assert!(report.error.is_none());
+}
+
+#[tokio::test]
+async fn a_failing_operation_makes_the_task_failed() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new("t", vec![Operation::new("fail", Value::Null)]);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(report.status, TaskStatus::Failed);
+    let result = &report.results[0];
+    assert!(!result.success);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("deliberate failure")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_task_cannot_be_run_again() {
+    let (engine, probe) = engine(2);
+    let mut task = sleeps(1, 10, ExecutionMode::Sequential);
+    engine.run(&mut task).await.unwrap();
+    let before = probe.started();
+    let err = engine.run(&mut task).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ForgeError::InvalidTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Running
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(probe.started(), before);
+    assert_eq!(task.status, TaskStatus::Completed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_ends_the_task_as_cancelled() {
+    let (engine, probe) = engine(2);
+    let mut task = sleeps(3, 10_000, ExecutionMode::Concurrent);
+    let token = CancellationToken::new();
+
+    let canceller = {
+        let token = token.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        }
+    };
+    let (report, ()) = tokio::join!(engine.run_with_cancel(&mut task, &token), canceller);
+    let report = report.unwrap();
+
+    assert_eq!(report.status, TaskStatus::Cancelled);
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(report.summary.failed, 3);
+    assert!(report.results.iter().all(|r| !r.success));
+    assert!(
+        report.total_duration_ms < 1_000.0,
+        "{}",
+        report.total_duration_ms
+    );
+    // Two ran, one never started (limit is 2).
+    assert_eq!(probe.started(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling: sequential vs concurrent, bounds, ordering
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn sequential_mode_runs_one_operation_at_a_time() {
+    let (engine, probe) = engine(8); // a high limit must not matter
+    let mut task = sleeps(4, 100, ExecutionMode::Sequential);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.max_concurrency, 1);
+    assert_eq!(probe.max(), 1);
+    assert!(
+        (400.0..410.0).contains(&report.total_duration_ms),
+        "4 x 100 ms in sequence: {}",
+        report.total_duration_ms
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_mode_overlaps_independent_operations() {
+    let (engine, probe) = engine(4);
+    let mut task = sleeps(4, 100, ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    assert_eq!(report.max_concurrency, 4);
+    assert_eq!(probe.max(), 4);
+    assert!(
+        (100.0..110.0).contains(&report.total_duration_ms),
+        "4 x 100 ms in parallel: {}",
+        report.total_duration_ms
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrency_never_exceeds_the_configured_limit() {
+    let (engine, probe) = engine(3);
+    let mut task = sleeps(10, 50, ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.summary.succeeded, 10);
+    assert_eq!(probe.max(), 3, "exactly the limit, never more");
+    // ceil(10 / 3) = 4 waves of 50 ms.
+    assert!(
+        (200.0..210.0).contains(&report.total_duration_ms),
+        "{}",
+        report.total_duration_ms
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_concurrency_limit_of_zero_is_treated_as_one() {
+    let (engine, probe) = engine(0);
+    let mut task = sleeps(3, 10, ExecutionMode::Concurrent);
+    engine.run(&mut task).await.unwrap();
+    assert_eq!(probe.max(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_follow_operation_order_not_completion_order() {
+    let (engine, _) = engine(3);
+    let mut task = Task::new(
+        "order",
+        vec![
+            Operation::new("sleep", json!({"millis": 300})).with_id("slow"),
+            Operation::new("sleep", json!({"millis": 200})).with_id("medium"),
+            Operation::new("sleep", json!({"millis": 100})).with_id("fast"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    let ids: Vec<_> = report
+        .results
+        .iter()
+        .map(|r| r.operation_id.as_str())
+        .collect();
+    assert_eq!(ids, ["slow", "medium", "fast"]);
+    assert_eq!(report.results[0].output, json!(300));
+}
+
+// ---------------------------------------------------------------------------
+// Failure policy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sequential_mode_stops_at_the_first_failure() {
+    let (engine, probe) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null).with_id("first"),
+            Operation::new("sleep", json!({"millis": 1})).with_id("second"),
+        ],
+    );
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(probe.started(), 0, "the second operation must not start");
+    assert!(
+        report.results[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("skipped")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_mode_runs_everything_even_when_one_fails() {
+    let (engine, _) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null),
+            Operation::new("sleep", json!({"millis": 10})),
+            Operation::new("sleep", json!({"millis": 20})),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(report.summary.succeeded, 2);
+    assert_eq!(report.summary.failed, 1);
+}
+
+#[tokio::test]
+async fn a_panicking_tool_is_contained() {
+    let (engine, _) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("panic", Value::Null).with_id("boom"),
+            Operation::new("sleep", json!({"millis": 1})).with_id("fine"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let boom = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "boom")
+        .unwrap();
+    let fine = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "fine")
+        .unwrap();
+    assert!(!boom.success);
+    assert!(boom.error.as_deref().unwrap().contains("panicked"));
+    assert!(fine.success);
+}
+
+// ---------------------------------------------------------------------------
+// Timeouts
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn timeout_stops_slow_operations_and_keeps_finished_results() {
+    let (engine, _) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 10})).with_id("quick"),
+            Operation::new("sleep", json!({"millis": 60_000})).with_id("stuck"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent)
+    .with_timeout(Duration::from_millis(100));
+
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert!(
+        report
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 100 ms")
+    );
+    assert!(report.results[0].success, "finished work is preserved");
+    let stuck = &report.results[1];
+    assert!(!stuck.success);
+    assert!(stuck.error.as_deref().unwrap().contains("timed out"));
+    assert!(
+        (100.0..110.0).contains(&report.total_duration_ms),
+        "{}",
+        report.total_duration_ms
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_applies_to_sequential_tasks_too() {
+    let (engine, probe) = engine(1);
+    let mut task =
+        sleeps(3, 60, ExecutionMode::Sequential).with_timeout(Duration::from_millis(100));
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    // First finished at 60 ms, second was interrupted at 100 ms, third never started.
+    assert!(report.results[0].success);
+    assert!(!report.results[1].success);
+    assert!(!report.results[2].success);
+    assert_eq!(probe.started(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn report_serializes_to_the_documented_json_shape() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "json",
+        vec![
+            Operation::new("sleep", json!({"millis": 5})).with_id("ok"),
+            Operation::new("fail", Value::Null).with_id("bad"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+
+    let value = serde_json::to_value(&report).unwrap();
+    assert_eq!(value["task_name"], json!("json"));
+    assert_eq!(value["status"], json!("failed"));
+    assert_eq!(value["mode"], json!("concurrent"));
+    assert_eq!(
+        value["summary"],
+        json!({"total": 2, "succeeded": 1, "failed": 1})
+    );
+    assert!(value["total_duration_ms"].is_f64());
+    assert!(value["task_id"].is_string());
+    assert_eq!(value["results"][0]["operation_id"], json!("ok"));
+    assert_eq!(value["results"][0]["success"], json!(true));
+    assert_eq!(value["results"][0]["output"], json!(5));
+    assert!(value["results"][0].get("error").is_none());
+    assert_eq!(value["results"][1]["success"], json!(false));
+    assert!(value["results"][1]["error"].is_string());
+
+    // And it round-trips.
+    let back: forge_core::ExecutionReport = serde_json::from_value(value).unwrap();
+    assert_eq!(back, report);
+}

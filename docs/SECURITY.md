@@ -1,0 +1,110 @@
+# Security
+
+> FORGE MINI is **not production-secure**. It demonstrates sound habits
+> (least privilege, deny by default, bounded resources) but it is not a sandbox.
+
+## Threat model
+
+**Assets:** files on the host, the host's processes, secrets in the environment.
+
+**Actors and inputs:**
+
+| Input | Trust |
+|---|---|
+| Task JSON (operations, tool inputs) | **Untrusted in content.** In the future it may be produced by an LLM that was prompt-injected. It chooses *which* tools run and with *what* input. |
+| Command-line flags (`--grant`, `--allow-command`, `--workspace`) | **Trusted.** They are the policy; whoever controls them controls the boundary. |
+| Files inside the workspace | Untrusted data, but an allowed command may *execute* them (see shell). |
+
+**Goals:** a task may only (a) use granted permissions, (b) touch files inside the
+workspace, (c) start commands that match the allowlist, (d) consume bounded
+time and output.
+
+**Non-goals:** defending against a malicious *allowlisted program*, a malicious
+local user racing the filesystem, kernel/container escapes, denial of service
+through CPU or memory use by an allowed command.
+
+## Permission boundaries
+
+* Each tool declares the permissions it needs (`TypedTool::PERMISSIONS`).
+* The granted set comes only from configuration. **Default: `filesystem_read`.**
+  `filesystem_write` and `shell_execution` must be granted explicitly.
+* Enforcement happens twice: `ForgeEngine::validate` rejects the *whole task*
+  before anything runs, and `executor::execute_one` re-checks each operation.
+* Task files cannot grant permissions to themselves: there is no such field, and
+  unknown fields are rejected.
+
+`filesystem_write` is defined and enforced, but no built-in tool uses it yet.
+
+## Filesystem restrictions
+
+`Workspace::resolve` (used by `list_files` and `read_file`):
+
+1. Relative paths, or absolute paths that start with the (canonical) workspace
+   root, are accepted; any other absolute path is rejected.
+2. `.` and `..` are resolved lexically; a path that climbs above the root is
+   rejected (`path '…' is outside the workspace`). `a/../b` inside the root is fine.
+3. Each component is checked with `symlink_metadata`; **a symlink anywhere in the
+   path is rejected**, even one that points inside the workspace. Listing reports
+   symlinks as `symlink` without following them.
+4. NUL bytes are rejected.
+5. Reads are size-limited (default 1 MiB, max 16 MiB) and must be valid UTF-8;
+   listings are capped at 10 000 entries.
+
+Covered by tests: `../` traversal (several shapes), absolute paths outside,
+symlinks to files and directories outside and inside, missing files, wrong kinds.
+
+**Known limits**
+
+* **TOCTOU:** the path is validated, then opened. A local attacker who can
+  replace a path component with a symlink *between* those steps could escape.
+  A robust fix uses `openat`/`O_NOFOLLOW` (or a capability-based crate), which
+  needs platform-specific or `unsafe` code that this project avoids.
+* Hard links, bind mounts and special files are not specially handled.
+* Case-insensitive or Unicode-normalising filesystems are not considered.
+
+## Shell execution limitations
+
+What is enforced:
+
+* **No shell interpreter.** `std::process::Command::new(program).args(args)`; the
+  command string is only split on whitespace. `; | && $() * >` are literal text.
+  There is no quoting, so arguments containing spaces cannot be expressed.
+* **Deny by default.** With no `--allow-command` rules every command is refused.
+  Rules are token prefixes (`cargo test` allows `cargo test --workspace`, not
+  `cargo install`). The program token must match exactly (`/bin/ls` ≠ `ls`).
+* Explicit working directory (the workspace root).
+* Environment **cleared**, then only `PATH, HOME, LANG, LC_ALL, TMPDIR,
+  CARGO_HOME, RUSTUP_HOME, RUSTUP_TOOLCHAIN` are passed through.
+* stdin is closed. stdout/stderr are captured and capped (256 KiB each).
+* Timeout (default 30 s): the child gets SIGKILL and is reaped. Dropping the
+  operation (task timeout, Ctrl-C) also kills it (`kill_on_drop`).
+
+**An allowlist alone is not a complete security sandbox.** In particular:
+
+* An allowed program can do anything *that program* can do. `cargo test`
+  compiles and runs `build.rs` scripts, proc macros and tests from the
+  workspace, i.e. **arbitrary code with your user's privileges**. `git` can run
+  hooks, `find -exec` runs commands, `ls`/`cat` can read anywhere your user can,
+  because path restrictions apply to the filesystem *tools*, not to child processes.
+* Arguments are not inspected. `cargo test` + `--manifest-path /elsewhere` is
+  allowed because only the prefix is matched.
+* Only the direct child is killed on timeout; **grandchildren are not**
+  (no process-group or cgroup handling). A grandchild that keeps a pipe open can
+  also make the call run until the timeout.
+* No CPU, memory, file-descriptor or process-count limits; no network isolation;
+  `PATH` is trusted (a writable directory early in `PATH` can shadow a program).
+
+**Recommendations for real deployments:** allow only specific, fully-argumented
+commands you have reviewed; run the whole runtime in a container/VM with no
+secrets and a read-only root; add `rlimit`s, a process group/cgroup, seccomp or
+a user namespace; or replace the shell tool with purpose-built tools.
+
+## Other notes
+
+* The project forbids `unsafe` (`unsafe_code = "forbid"` at workspace level).
+* Tool panics are contained and reported; they do not crash the runtime.
+* Logging uses `tracing` on stderr. Operation *inputs and outputs* are not
+  logged at the default level, but command lines are logged at `debug`.
+* The number of operations (≤ 1000), the task timeout (≤ 1 h), concurrency
+  (≤ 256), file size and listing size are all bounded.
+* No dependency audit (`cargo audit`/`cargo deny`) was run in this environment.

@@ -1,0 +1,13 @@
+{
+  "name": "toolchain-version",
+  "description": "Runs one allowlisted, read-only command. Needs: --grant shell_execution --allow-command \"cargo --version\"",
+  "mode": "sequential",
+  "timeout_ms": 20000,
+  "operations": [
+    {
+      "id": "cargo-version",
+      "tool": "shell",
+      "input": { "command": "cargo --version" }
+    }
+  ]
+}
