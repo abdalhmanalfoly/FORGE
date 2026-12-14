@@ -1,45 +1,45 @@
 # FORGE MINI
 
-**FORGE MINI** هو Runtime صغير ومكتوب بـ Rust وظيفته تنفيذ "أدوات" (Tools) لصالح وكلاء الذكاء الاصطناعي بشكل منظم وآمن نسبيًا.
+**FORGE MINI** is a small Rust runtime that executes tools for AI agents in a structured and relatively safe way.
 
-الفكرة الأساسية: بدل ما الـ Agent ينفذ أوامر/أكواد مباشرة وبشكل فوضوي، يرسل مهمة (Task) بصيغة JSON، والـ runtime يقوم بـ:
-- قراءة المهمة والتحقق منها (Validation)
-- التأكد من وجود الأدوات المطلوبة
-- فحص الصلاحيات (Permissions) قبل التنفيذ
-- جدولة العمليات (Sequential أو Concurrent)
-- تنفيذ الأدوات مع عزل الأخطاء والـ timeout والإلغاء
-- إرجاع تقرير تنفيذ منظم (Execution Report) بصيغة JSON/نص
+The core idea: instead of letting an agent run commands/code directly and chaotically, the agent (or a human) submits a **Task** as JSON. The runtime then:
+- parses and validates the task
+- resolves requested tools
+- checks permissions before execution
+- schedules operations (sequential or concurrent)
+- executes tools with timeouts, cancellation, and panic isolation
+- returns a structured execution report (text or JSON)
 
-> **مهم:** هذا المشروع لا يحتوي على LLM. هو طبقة تنفيذ/أدوات فقط (Tool Execution Runtime). كما أنه **ليس Sandbox آمن للإنتاج**، بل مشروع تعليمي/أساس هندسي جيد (learning-grade). راجع `docs/SECURITY.md`.
+> **Important:** This project does **not** include an LLM. It is a tool-execution runtime only. It is also **not a production-secure sandbox**; it is a learning-grade foundation. See `docs/SECURITY.md`.
 
 ---
 
-## ماذا يقدّم المشروع؟
+## What This Project Provides
 
-- Workspace بـ Cargo مكوّن من 4 crates منفصلة بوضوح.
-- Rust Edition 2024 و `unsafe_code = "forbid"` (لا يوجد unsafe).
-- نظام Tools قابل للتوسعة:
-  - تكتب الأداة كـ `TypedTool` (مدخل/مخرج مُعرّف بالأنواع)
-  - وتحصل تلقائيًا على تنفيذ ديناميكي `Tool` عبر blanket impl.
-- 4 أدوات مدمجة:
+- Cargo workspace with 4 clearly separated crates
+- Rust 2024 edition, with `unsafe_code = "forbid"` (no `unsafe`)
+- Extensible tool system:
+  - implement `TypedTool` (typed input/output)
+  - get a dynamic `Tool` implementation automatically via a blanket impl
+- 4 built-in tools:
   - `calculator`
   - `list_files`
   - `read_file`
-  - `shell` (مقيّد جدًا)
-- نظام صلاحيات (`filesystem_read`, `filesystem_write`, `shell_execution`) مع افتراضي آمن: **قراءة فقط**.
-- عزل مسارات الملفات داخل Workspace فقط + رفض `..` والمسارات الخارجة والـ symlinks.
-- Scheduler غير متزامن (Tokio) مع:
-  - حد أقصى للتوازي (bounded concurrency)
-  - timeout للمهمة كاملة
-  - إلغاء تعاوني (Ctrl-C / CancellationToken)
-  - عزل panic حتى لا يسقط الـ runtime
-- آلة حالات للمهمة (Task State Machine): `pending → running → completed|failed|cancelled`
-- CLI باسم `forge` يدعم إخراج نصي و JSON + logging عبر `tracing`.
-- توثيق معماري وأمني وتعليمي داخل `docs/`.
+  - `shell` (restricted)
+- Permission system (`filesystem_read`, `filesystem_write`, `shell_execution`) with safe defaults (**read-only**)
+- Workspace-confined filesystem access (rejects traversal, outside absolute paths, and symlinks in tool paths)
+- Async scheduler (Tokio) with:
+  - bounded concurrency
+  - task-wide timeout
+  - cooperative cancellation (`Ctrl-C` / `CancellationToken`)
+  - panic isolation (a tool panic becomes a failed operation, not a runtime crash)
+- Task state machine: `pending -> running -> completed | failed | cancelled`
+- `forge` CLI with text/JSON output and structured logging via `tracing`
+- Architecture, security, and learning documentation in `docs/`
 
 ---
 
-## هيكل المشروع (Workspace)
+## Workspace Structure
 
 ```text
 .
@@ -47,40 +47,40 @@
 ├── Cargo.lock
 ├── README.md
 ├── docs/
-│   ├── ARCHITECTURE.md         # المعمارية وتدفق التنفيذ
-│   ├── SECURITY.md             # نموذج التهديد والقيود الأمنية
-│   └── LEARNING_GUIDE.md       # شرح مفاهيم Rust المستخدمة في المشروع
+│   ├── ARCHITECTURE.md         # Architecture and execution flow
+│   ├── SECURITY.md             # Threat model and security limits
+│   └── LEARNING_GUIDE.md       # Rust concepts used in this project
 ├── examples/
-│   ├── sample_task.json        # مثال مهمة (concurrent)
-│   └── shell_task.json         # مثال مهمة shell (تحتاج صلاحية + allowlist)
+│   ├── sample_task.json        # Example task (concurrent)
+│   └── shell_task.json         # Example shell task (requires grant + allowlist)
 └── crates/
-    ├── forge-core/             # الأنواع الأساسية (بدون I/O)
-    ├── forge-tools/            # الأدوات المدمجة
-    ├── forge-runtime/          # المحرك/الـ scheduler/registry/executor
-    └── forge-cli/              # واجهة سطر الأوامر `forge`
+    ├── forge-core/             # Core types/traits (no I/O)
+    ├── forge-tools/            # Built-in tools
+    ├── forge-runtime/          # Registry, executor, scheduler, engine
+    └── forge-cli/              # `forge` CLI binary
 ```
 
-### مسؤولية كل Crate
+### Crate Responsibilities
 
-| Crate | الدور |
+| Crate | Responsibility |
 |---|---|
-| `forge-core` | يعرّف "لغة" المشروع: Task/Operation/Status/Mode، Tool traits، Results/Report، Errors، Permissions. لا I/O ولا async runtime. |
-| `forge-tools` | تنفيذ الأدوات الفعلية (calculator/filesystem/shell). يعرف `forge-core` فقط ولا يعرف الـ engine. |
-| `forge-runtime` | تسجيل الأدوات وتشغيلها: `ToolRegistry` + `executor` + `Scheduler` + `ForgeEngine`. يعرف `forge-core` فقط (و `forge-tools` فقط في الاختبارات). |
-| `forge-cli` | نقطة التجميع (composition root): يقرأ CLI args، يبني الـ engine، يسجل الأدوات، يشغل المهمة، ويطبع النتيجة. |
+| `forge-core` | Shared vocabulary: task/operation/status/mode, tool traits, results/report, errors, permissions. No I/O, no async runtime. |
+| `forge-tools` | Concrete built-in tools (`calculator`, `filesystem`, `shell`). Depends on `forge-core` only. |
+| `forge-runtime` | Executes tasks: `ToolRegistry`, executor, scheduler, and `ForgeEngine`. Depends on `forge-core` (and `forge-tools` only in tests). |
+| `forge-cli` | Composition root: parses CLI args, builds the engine, registers tools, runs/inspects tasks, renders output. |
 
-هذا الفصل مهم لأنه يجعل إضافة أداة جديدة ممكنة بدون تعديل المحرك.
+This separation allows adding a new tool without modifying the engine.
 
 ---
 
-## المعمارية وتدفق التنفيذ
+## Architecture and Execution Flow
 
 ```mermaid
 flowchart LR
     CLI["forge-cli<br/>(clap, output)"] -->|Task JSON| ENG
     subgraph RT["forge-runtime"]
         ENG["ForgeEngine<br/>validate / run / report"]
-        REG["ToolRegistry<br/>name → Arc&lt;dyn Tool&gt;"]
+        REG["ToolRegistry<br/>name -> Arc&lt;dyn Tool&gt;"]
         SCH["Scheduler<br/>JoinSet + deadline + cancel"]
         EXE["executor::execute_one<br/>permission re-check + timing"]
         ENG --> REG
@@ -103,49 +103,47 @@ flowchart LR
     EXE --> TR
 ```
 
-### ماذا يحدث عند تشغيل `forge run task.json`؟
+### What Happens on `forge run task.json`
 
-1. **CLI** يقرأ ملف JSON ويحوّله إلى `Task` (`Task::from_json`).
-2. يتم تطبيع العملية (Normalization): أي عملية بدون `id` تحصل على `op-1`, `op-2`...
-3. **CLI** يبني `ForgeEngine`:
-   - يفتح الـ workspace (canonicalize)
-   - يجهّز `ShellPolicy` (deny by default + allow prefixes من args)
-   - يحدد الصلاحيات الممنوحة
-   - يسجل الأدوات في `ToolRegistry`
-4. **Engine** ينفذ `run_with_cancel`:
-   - يتحقق أن المهمة `Pending`
-   - يعمل pre-flight validation
-   - إن وجدت مشاكل: يرفض المهمة كلها ويرجع `Rejected` ولا ينفذ أي عملية
-   - إن كانت سليمة: يحوّل الحالة إلى `Running`
-   - يجهّز Jobs (tool + input + operation_id)
-   - يمررها للـ `Scheduler`
-5. **Scheduler** يشغّل العمليات حسب الوضع:
-   - `sequential`: عملية واحدة في كل مرة + fail-fast
-   - `concurrent`: حتى `max_concurrency` عمليات بالتوازي + يكمل الباقي حتى لو فشلت عملية
-6. كل عملية تُنفذ عبر `executor::execute_one`:
-   - إعادة فحص الصلاحيات (defence in depth)
-   - قياس الزمن
-   - تنفيذ الأداة
-   - تحويل الخطأ إلى `ToolResult` (بدون إسقاط باقي النتائج)
-7. **Engine** يحدد الحالة النهائية ويُنشئ `ExecutionReport`.
+1. **CLI** reads the JSON file and parses it into a `Task` (`Task::from_json`).
+2. The task is normalized (missing operation IDs become `op-1`, `op-2`, ...).
+3. **CLI** builds a `ForgeEngine`:
+   - opens/canonicalizes the workspace
+   - builds a `ShellPolicy` (deny by default + allowed command prefixes from CLI args)
+   - builds the granted permission set
+   - registers built-in tools in a `ToolRegistry`
+4. **Engine** runs `run_with_cancel`:
+   - verifies the task is `Pending`
+   - performs pre-flight validation
+   - if validation fails: rejects the whole task (`Rejected`) and executes nothing
+   - if valid: transitions to `Running`, prepares jobs, and passes them to the scheduler
+5. **Scheduler** executes jobs by mode:
+   - `sequential`: one at a time, fail-fast
+   - `concurrent`: up to `max_concurrency` at once, continue running remaining jobs even if some fail
+6. **Executor** runs each operation:
+   - re-checks permissions (defense in depth)
+   - measures duration
+   - executes the tool
+   - converts tool errors into failed `ToolResult`s (without hiding other results)
+7. **Engine** finalizes task status and returns an `ExecutionReport`.
 
-### آلة حالات المهمة (Task State Machine)
+### Task State Machine
 
 ```text
-Pending ──► Running ──► Completed
-   │           ├──────► Failed
-   │           └──────► Cancelled
-   ├──► Failed      (رفض قبل التنفيذ / validation)
-   └──► Cancelled
+Pending -> Running -> Completed
+   |          \-----> Failed
+   |          \-----> Cancelled
+   \-> Failed      (rejected during validation)
+   \-> Cancelled
 ```
 
-الانتقالات القانونية معرفة في مكان واحد فقط: `TaskStatus::can_transition_to`، والتنفيذ الفعلي عبر `Task::transition`.
+Legal transitions are defined only in `TaskStatus::can_transition_to`, and applied only via `Task::transition`.
 
 ---
 
-## نموذج المهمة (Task JSON)
+## Task Format (JSON)
 
-مثال (من `examples/sample_task.json`):
+Example (`examples/sample_task.json`):
 
 ```json
 {
@@ -161,190 +159,198 @@ Pending ──► Running ──► Completed
 }
 ```
 
-### الحقول
+### Task Fields
 
-- `name` (مطلوب): اسم المهمة.
-- `description` (اختياري): وصف حر.
-- `mode` (اختياري): `sequential` (الافتراضي) أو `concurrent`.
-- `timeout_ms` (اختياري): مهلة المهمة كاملة بالملي ثانية (الافتراضي 30000، الحد الأقصى 3,600,000).
-- `operations` (مطلوب): قائمة العمليات.
+- `name` (required): human-readable task name
+- `description` (optional): free-form description
+- `mode` (optional): `sequential` (default) or `concurrent`
+- `timeout_ms` (optional): whole-task timeout in milliseconds (default `30000`, max `3_600_000`)
+- `operations` (required): list of operations
 
-### حقول العملية (Operation)
+### Operation Fields
 
-- `id` (اختياري): معرف فريد داخل المهمة. إن لم يُكتب يُولَّد تلقائيًا (`op-1`, ...).
-- `tool` (مطلوب): اسم الأداة المسجلة.
-- `input` (اختياري): JSON خاص بالأداة (إن غاب يُعامل كـ `null`، وبعض الأدوات تقبل ذلك حسب schema).
+- `id` (optional): unique operation ID within the task (auto-filled as `op-1`, ... if omitted)
+- `tool` (required): registered tool name
+- `input` (optional): tool-specific JSON input (`null`/missing is treated as `{}` during parsing)
 
-### قواعد مهمة في التحقق (Validation)
+### Validation Rules (Important)
 
-- أسماء/هياكل غير معروفة في JSON مرفوضة (`deny_unknown_fields`) — هذا مفيد لاكتشاف الأخطاء الإملائية.
-- المهمة يجب أن تحتوي عملية واحدة على الأقل.
-- حد أقصى 1000 عملية لكل مهمة.
-- `timeout_ms` يجب أن يكون بين 1 و 3,600,000.
-- IDs العمليات يجب أن تكون فريدة وغير فارغة.
-- يتم التحقق من:
-  - الأداة موجودة؟
-  - الصلاحيات ممنوحة؟
-  - input الأداة صحيح حسب schema + check() الخاصة بالأداة؟
+- Unknown JSON fields are rejected (`deny_unknown_fields`) to catch typos early
+- Task must contain at least one operation
+- Maximum `1000` operations per task
+- `timeout_ms` must be between `1` and `3_600_000`
+- Operation IDs must be unique and non-empty
+- Pre-flight validation checks:
+  - tool exists
+  - required permissions are granted
+  - tool input is valid (schema + tool `check()`)
 
-إذا فشل validation: **لا يتم تنفيذ أي عملية**.
+If validation fails, **nothing executes**.
 
 ---
 
-## الأدوات المدمجة (Built-in Tools)
+## Built-in Tools
 
-| الأداة | الصلاحيات المطلوبة | الوصف | ملاحظات |
+| Tool | Required permissions | Description | Notes |
 |---|---|---|---|
-| `calculator` | لا شيء | عمليات حسابية بسيطة | تدعم `add/subtract/multiply/divide` (وتقبل أسماء طويلة مثل `addition`...) وترفض القسمة على صفر ونتائج غير منتهية (inf/NaN). |
-| `list_files` | `filesystem_read` | عرض محتويات مجلد داخل الـ workspace | تُرجع `name/kind/size_bytes/modified_unix_secs` مرتبة بالاسم. لا تتبع symlinks. حد أقصى 10,000 عنصر. |
-| `read_file` | `filesystem_read` | قراءة ملف UTF-8 داخل الـ workspace | حد افتراضي 1 MiB وحد أقصى 16 MiB. يرفض الملفات غير UTF-8 والملفات الكبيرة. |
-| `shell` | `shell_execution` | تشغيل أمر من allowlist بدون shell | ينفذ البرنامج كـ `program + args` مباشرة (لا `sh -c`)، يمرر env محدود، يحدد timeout، ويحد حجم stdout/stderr. exit code غير الصفري يُعاد كبيانات وليس خطأ tool. |
+| `calculator` | none | Basic arithmetic | Supports `add/subtract/multiply/divide` (and aliases like `addition`). Rejects division by zero and non-finite results (`inf`/`NaN`). |
+| `list_files` | `filesystem_read` | Lists a directory inside the workspace | Returns sorted entries with `name`, `kind`, `size_bytes`, `modified_unix_secs`. Does not follow symlinks. Max 10,000 entries. |
+| `read_file` | `filesystem_read` | Reads a UTF-8 text file inside the workspace | Default limit 1 MiB, hard limit 16 MiB. Rejects non-UTF-8 and oversized files. |
+| `shell` | `shell_execution` | Runs an allowlisted command without a shell | Executes `program + args` directly (no `sh -c`), uses a cleared env with a small passthrough list, timeout, and capped stdout/stderr. Non-zero exit is returned as data, not a tool error. |
 
-### ملاحظات مهمة عن أداة `shell`
+### Shell Tool Notes
 
-- **مقفلة افتراضيًا**: بدون `--allow-command` لن يُسمح بأي أمر.
-- المطابقة تتم على **بادئة tokens** (prefix tokens):
-  - السماح بـ `cargo test` يسمح بـ `cargo test --workspace`
-  - لكنه لا يسمح بـ `cargo install ...`
-- لا يوجد quoting؛ التقسيم بالمسافات فقط.
-- لا يوجد shell parsing، لذلك `; | && $()` لا تُفسَّر كبنية shell (لكنها تبقى نصًا حرفيًا في args).
-- هذا ليس sandbox: الأمر المسموح قد ينفذ أي شيء ضمن صلاحيات المستخدم.
+- **Deny by default**: no commands are allowed unless you pass `--allow-command`
+- Matching is **token-prefix based**:
+  - allowing `cargo test` allows `cargo test --workspace`
+  - it does **not** allow `cargo install ...`
+- No quoting support; input is split on whitespace
+- No shell parsing, so `; | && $()` are not interpreted as shell syntax (they are literal args)
+- This is **not** a sandbox: an allowed command can still do anything that program can do under your user account
 
 ---
 
-## الصلاحيات (Permissions)
+## Permissions
 
-الصلاحيات المتاحة:
-- `filesystem_read` (ممنوحة افتراضيًا)
-- `filesystem_write` (معرّفة لكن لا توجد أداة مدمجة تستخدمها الآن)
+Available permissions:
+- `filesystem_read` (granted by default)
+- `filesystem_write` (defined, but no built-in tool currently uses it)
 - `shell_execution`
 
-خصائص مهمة:
-- الصلاحيات تُمنح من الـ CLI فقط (`--grant ...`)، وليس من ملف المهمة.
-- يتم الفحص مرتين:
-  1. قبل التنفيذ في `ForgeEngine::validate` (رفض المهمة كاملة)
-  2. قبل تنفيذ كل عملية في `executor::execute_one` (دفاع إضافي)
+Important properties:
+- Permissions are granted by CLI configuration (`--grant ...`), not by the task file
+- Enforcement happens twice:
+  1. pre-flight validation in `ForgeEngine::validate` (reject whole task)
+  2. per-operation re-check in `executor::execute_one` (defense in depth)
 
 ---
 
-## واجهة سطر الأوامر (CLI)
+## CLI (`forge`)
 
-الباينري اسمه `forge` (crate: `forge-cli`).
+Binary name: `forge` (crate: `forge-cli`)
 
-### الأوامر
+### Commands
 
-- `forge tools` — عرض الأدوات المسجلة والصلاحيات المطلوبة
-- `forge run <task.json>` — تنفيذ مهمة
-- `forge inspect <task.json>` — التحقق من المهمة بدون تنفيذ
-- `forge version` — عرض الإصدار
+- `forge tools` — list registered tools and required/granted permissions
+- `forge run <task.json>` — execute a task
+- `forge inspect <task.json>` — validate a task without executing it
+- `forge version` — print version info
 
-### أهم الخيارات (Global Options)
+### Global Options
 
-- `--workspace <DIR>`: جذر مساحة العمل (افتراضي `.`)
-- `--grant <PERMISSION>`: منح صلاحية (يمكن تكرارها)
-- `--allow-command "<PREFIX>"`: السماح ببادئة أمر shell (يمكن تكرارها)
-- `--max-concurrency <N>`: حد التوازي في وضع `concurrent` (افتراضي 4، من 1 إلى 256)
-- `--format text|json`: صيغة الإخراج
-- `-v / -vv / -vvv`: زيادة مستوى اللوج على stderr (`RUST_LOG` يملك الأولوية)
+- `--workspace <DIR>`: workspace root for filesystem tools and shell working directory (default `.`)
+- `--grant <PERMISSION>`: grant a permission (repeatable)
+- `--allow-command "<PREFIX>"`: allow a shell command prefix (repeatable)
+- `--max-concurrency <N>`: max parallel operations in `concurrent` mode (default `4`, range `1..=256`)
+- `--format text|json`: output format
+- `-v / -vv / -vvv`: increase stderr log verbosity (`RUST_LOG` overrides)
 
-### أكواد الخروج (Exit Codes)
+### Exit Codes
 
-- `0`: نجاح (أو inspect صالح)
-- `1`: المهمة فشلت / رُفضت / غير صالحة
-- `2`: خطأ استخدام/قراءة ملف/JSON/مشاكل CLI نفسها
+- `0`: success (task completed / inspect valid)
+- `1`: task failed, rejected, cancelled, or invalid
+- `2`: usage/I/O/parse error
 
-### أمثلة استخدام
+### Examples
 
 ```bash
-# عرض الأدوات
+# List tools
 forge tools
 
-# التحقق من مهمة بدون تنفيذ
+# Validate a task without executing it
 forge inspect examples/sample_task.json
 
-# تشغيل مهمة
+# Run a task
 forge run examples/sample_task.json
 
-# تشغيل مع إخراج JSON
+# Run with JSON output
 forge run examples/sample_task.json --format json
 
-# تشغيل مثال shell (يحتاج صلاحية + allowlist)
+# Run the shell example (requires permission + allowlist)
 forge --grant shell_execution --allow-command "cargo --version" run examples/shell_task.json
 ```
 
-> أثناء التطوير داخل المستودع عادةً ستستخدم:
-> `cargo run -p forge-cli -- <args>`
+During development inside this repository, use:
+
+```bash
+cargo run -p forge-cli -- <args>
+```
 
 ---
 
-## شكل المخرجات (Reports)
+## Output / Reports
 
-### تقرير التنفيذ (`ExecutionReport`)
-يحتوي على:
+### Execution Report (`ExecutionReport`)
+
+Contains:
 - `task_id`, `task_name`, `status`, `mode`, `max_concurrency`
 - `total_duration_ms`
-- `results[]` (لكل عملية: `operation_id`, `tool`, `success`, `duration_ms`, `output`, `error?`)
-- `summary` (`total/succeeded/failed`)
-- `error` على مستوى المهمة (مثل timeout/cancelled)
+- `results[]` (per operation: `operation_id`, `tool`, `success`, `duration_ms`, `output`, optional `error`)
+- `summary` (`total`, `succeeded`, `failed`)
+- task-level `error` (e.g. timeout/cancelled)
 
-### سلوك مهم
-- فشل أداة لا يعني إسقاط التقرير بالكامل؛ يتم تسجيله كـ `ToolResult` فاشل.
-- في `sequential` يتم التوقف عند أول فشل وتُعلّم العمليات التالية كـ "skipped".
-- في `concurrent` تُنفذ كل العمليات (حتى لو فشلت بعضُها).
+### Behavior Notes
 
----
-
-## الأمان والقيود (ملخص عملي)
-
-هذا المشروع يطبّق عادات جيدة (least privilege, deny by default, bounded resources) لكنه **ليس sandbox**.
-
-### ما الذي يتم حمايته جيدًا (ضمن نطاق المشروع)
-- رفض الأدوات غير المصرح بها قبل التنفيذ.
-- حصر ملفات `list_files/read_file` داخل workspace.
-- رفض traversal (`..`) والمسارات المطلقة الخارجة.
-- رفض symlinks في مسار أدوات الملفات.
-- shell بدون مترجم أوامر + allowlist + env محدود + timeout + حد لحجم المخرجات.
-
-### قيود معروفة (مهمة)
-- allowlist للأمر لا تمنع الأمر المسموح من فعل أشياء خطيرة (مثل `cargo test` الذي قد يشغل كود من المشروع).
-- فحص المسارات ليس ذريًا بالكامل (TOCTOU ممكن نظريًا).
-- لا توجد حدود CPU/Memory/Process-count حقيقية.
-- عند timeout يتم قتل العملية المباشرة، لكن الأحفاد (grandchildren) ليسوا مضمونَي القتل.
-- قيود المسارات تطبق على أدوات filesystem فقط، وليس على ما قد يفعله أمر shell مسموح به.
-
-التفاصيل الكاملة في: `docs/SECURITY.md`
+- A tool failure does not discard the whole report; it becomes a failed `ToolResult`
+- In `sequential` mode, execution stops at the first failure and remaining operations are marked as skipped
+- In `concurrent` mode, all operations run (subject to concurrency limit)
 
 ---
 
-## التوسعة: إضافة Tool جديدة
+## Security and Limitations (Practical Summary)
 
-إضافة أداة جديدة لا تتطلب تعديل المحرك، فقط:
+This project applies good habits (least privilege, deny by default, bounded resources), but it is **not a sandbox**.
 
-1. أنشئ نوعًا جديدًا للأداة.
-2. نفّذ `TypedTool`:
+### What Is Enforced Well (Within Project Scope)
+
+- Unauthorized tools/permissions are rejected before execution
+- `list_files`/`read_file` are confined to the workspace
+- Path traversal (`..`) and outside absolute paths are rejected
+- Symlinks in filesystem tool paths are rejected
+- Shell execution uses no shell interpreter, has an allowlist, limited env passthrough, timeout, and output caps
+
+### Known Limits
+
+- An allowlist does not make an allowed program safe (e.g. `cargo test` can execute code from the workspace)
+- Filesystem checks are not fully atomic (TOCTOU race is possible in theory)
+- No real CPU/memory/process-count limits
+- On timeout, the direct child is killed, but grandchildren are not guaranteed to be killed
+- Filesystem path restrictions apply to filesystem tools, not to what an allowed shell command may access
+
+Full details: `docs/SECURITY.md`
+
+---
+
+## Extending the Runtime (Add a New Tool)
+
+Adding a tool does not require changing the engine:
+
+1. Create a new tool type
+2. Implement `TypedTool`:
    - `NAME`, `DESCRIPTION`, `PERMISSIONS`
    - `Input`, `Output`
    - `run(...)`
-   - (اختياري) `check(...)` للتحقق الإضافي
-3. سجّلها في CLI داخل `build_engine` (أو في أي مكان يبني الـ registry).
+   - optional `check(...)` for extra validation
+3. Register it in the CLI composition root (`build_engine`) or in any custom registry builder
 
-مثال مرجعي بسيط: `crates/forge-tools/src/calculator.rs`
+Small reference example: `crates/forge-tools/src/calculator.rs`
 
-### لماذا هذا التصميم جيد؟
-- الـ runtime يتعامل مع `dyn Tool` فقط.
-- تحويل `TypedTool -> Tool` يتم تلقائيًا (blanket impl) مع:
-  - parsing للـ JSON
-  - validation
-  - serialization للمخرجات
-  - توحيد الأخطاء
+### Why This Design Works Well
+
+- The runtime operates on `dyn Tool` only
+- `TypedTool -> Tool` conversion is automatic (blanket impl), including:
+  - JSON parsing
+  - input validation
+  - output serialization
+  - error normalization
 
 ---
 
-## الاختبارات والجودة (حسب توثيق المشروع)
+## Testing and Quality
 
-المشروع يحتوي على اختبارات وحدة/تكامل داخل الـ crates (وليس مجلد tests في الجذر لأن الـ workspace virtual).
+The project contains unit/integration tests inside the crates (no root `tests/` directory because the workspace is virtual).
 
-أوامر التحقق القياسية:
+Standard checks:
 
 ```bash
 cargo fmt --all --check
@@ -353,56 +359,55 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-README الأصلي للمشروع يوثّق نتيجة تشغيل سابقة في بيئة التطوير:
-- **99 اختبار ناجح / 0 فشل**
-- Clippy بدون warnings (مع `-D warnings`)
+The original project README documented a previous local run with:
+- **99 passed, 0 failed**
+- Clippy passing with warnings denied
 
-> لم يتم تشغيل هذه الأوامر في هذه الجلسة (بطلبك: فهم المشروع فقط بدون تشغيل).
-
----
-
-## الأداء (ملخص من قياسات موثقة في المشروع)
-
-يوجد benchmark للـ scheduler في `crates/forge-runtime/benches/scheduling.rs` (ومذكور في README).
-
-النتائج الموثقة تُظهر:
-- في workloads تعتمد على I/O/wait، التوازي يعطي تسريعًا واضحًا تقريبًا حسب الحد.
-- overhead المحرك صغير جدًا (حوالي ميكروثانية لكل عملية في قياس no-op).
-- القياسات كانت على بيئة 1 vCPU لذلك لا تمثل تسريع CPU-bound الحقيقي.
+> These commands were not executed in this session (documentation/update only).
 
 ---
 
-## خارطة طريق مستقبلية (Roadmap)
+## Performance (Documented Summary)
 
-أفكار التوسع المذكورة في المشروع:
-- أداة `write_file` (الصلاحية موجودة بالفعل)
-- timeouts/retries لكل عملية + DAG dependencies (`depends_on`)
-- عزل أقوى للـ shell (process groups, rlimits, namespaces/seccomp, containers/WASM)
-- وصول ملفات أكثر أمانًا ذريًا (openat/O_NOFOLLOW)
-- واجهة LLM أمامية تحول طلبات اللغة الطبيعية إلى Task JSON
-- streaming progress events و daemon mode
-- حفظ تاريخ المهام وسجلات تدقيق منظمة
+A scheduler benchmark exists at `crates/forge-runtime/benches/scheduling.rs` (and is documented in the project).
+
+The documented results show:
+- for wait/I-O-style workloads, concurrency scales close to the configured limit
+- engine overhead is small (about ~1 microsecond per operation in the no-op benchmark)
+- measurements were taken on a 1-vCPU environment, so they do not represent CPU-bound parallel speedup
 
 ---
 
-## ملفات تستحق القراءة لفهم سريع
+## Future Roadmap (from project docs)
 
-- `crates/forge-core/src/task.rs` — نموذج المهمة + state machine
-- `crates/forge-core/src/tool.rs` — تصميم `Tool` / `TypedTool`
-- `crates/forge-runtime/src/engine.rs` — منطق التحقق والتنفيذ وبناء التقرير
-- `crates/forge-runtime/src/scheduler.rs` — التوازي، الإلغاء، timeout، fail-fast
-- `crates/forge-tools/src/filesystem.rs` — منطق الـ workspace sandbox
-- `crates/forge-tools/src/shell.rs` — سياسة تنفيذ الأوامر والقيود
-- `crates/forge-cli/src/commands.rs` — ربط كل شيء ببعضه (composition root)
-- `docs/ARCHITECTURE.md` و `docs/SECURITY.md` — التوثيق المعماري والأمني
+- `write_file` tool (`filesystem_write` permission already exists)
+- per-operation timeouts/retries and dependency graphs (`depends_on`)
+- stronger shell isolation (process groups, rlimits, namespaces/seccomp, container/WASM sandboxing)
+- race-free filesystem access (`openat`/`O_NOFOLLOW` style)
+- LLM front end that converts natural language into task JSON
+- streaming progress events and long-running daemon mode
+- persisted task history and structured audit logs
 
 ---
 
-## الخلاصة
+## Good Files to Read First
 
-FORGE MINI مشروع ممتاز لفهم كيفية بناء **Agent Tool Runtime** بطريقة هندسية نظيفة في Rust:
-- فصل مسؤوليات واضح بين الأنواع/الأدوات/المحرك/الـ CLI
-- تصميم أدوات قابل للتوسعة
-- نموذج تنفيذ آمن نسبيًا افتراضيًا (deny by default)
-- تقارير منظمة وأخطاء قابلة للتفسير
-- قاعدة جيدة يمكن البناء عليها لاحقًا لإضافة LLM planner أو عزل أقوى أو أدوات أكثر.
+- `crates/forge-core/src/task.rs` — task model and state machine
+- `crates/forge-core/src/tool.rs` — `Tool` / `TypedTool` abstraction
+- `crates/forge-runtime/src/engine.rs` — validation, execution orchestration, reporting
+- `crates/forge-runtime/src/scheduler.rs` — concurrency, timeout, cancellation, fail-fast behavior
+- `crates/forge-tools/src/filesystem.rs` — workspace sandboxing logic
+- `crates/forge-tools/src/shell.rs` — restricted command execution policy
+- `crates/forge-cli/src/commands.rs` — composition root (wires everything together)
+- `docs/ARCHITECTURE.md` and `docs/SECURITY.md` — architecture and security details
+
+---
+
+## Summary
+
+FORGE MINI is a clean Rust reference project for building an **agent tool execution runtime**:
+- clear separation of concerns across core/tools/runtime/CLI
+- extensible tool design
+- safe-by-default permission model
+- structured execution reports and explicit error handling
+- a solid base for future extensions (LLM planner, stronger isolation, more tools)
