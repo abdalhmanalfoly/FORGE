@@ -819,3 +819,245 @@ async fn report_serializes_to_the_documented_json_shape() {
     let back: forge_core::ExecutionReport = serde_json::from_value(value).unwrap();
     assert_eq!(back, report);
 }
+
+#[tokio::test]
+async fn depends_on_unknown_dependency_is_rejected_before_execution() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("calculator", json!({"operation":"add","a":1,"b":2}))
+                .with_id("a")
+                .with_depends_on(["missing"]),
+        ],
+    );
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.to_string().contains("unknown operation 'missing'"))
+            );
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn dependency_cycle_is_rejected_before_execution() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("calculator", json!({"operation":"add","a":1,"b":2}))
+                .with_id("a")
+                .with_depends_on(["b"]),
+            Operation::new("calculator", json!({"operation":"add","a":1,"b":2}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            assert!(issues.iter().any(|i| i.to_string().contains("cycle")));
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+#[derive(Clone, Default)]
+struct OrderProbe {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[derive(Deserialize)]
+struct OrderInput {
+    id: String,
+    millis: u64,
+}
+
+struct OrderTool(OrderProbe);
+impl TypedTool for OrderTool {
+    const NAME: &'static str = "order_sleep";
+    const DESCRIPTION: &'static str = "records start/end for DAG tests";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = OrderInput;
+    type Output = &'static str;
+    async fn run(&self, input: OrderInput) -> Result<&'static str, ToolError> {
+        self.0
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", input.id));
+        tokio::time::sleep(Duration::from_millis(input.millis)).await;
+        self.0
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("end:{}", input.id));
+        Ok("ok")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn diamond_dag_runs_a_then_bc_then_d() {
+    let probe = OrderProbe::default();
+    let mut registry = ToolRegistry::new();
+    registry.register(OrderTool(probe.clone())).unwrap();
+    let engine = ForgeEngine::new(
+        registry,
+        EngineConfig {
+            permissions: PermissionSet::default(),
+            max_concurrency: 4,
+        },
+    );
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("order_sleep", json!({"id":"a","millis":10})).with_id("a"),
+            Operation::new("order_sleep", json!({"id":"b","millis":10}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+            Operation::new("order_sleep", json!({"id":"c","millis":10}))
+                .with_id("c")
+                .with_depends_on(["a"]),
+            Operation::new("order_sleep", json!({"id":"d","millis":10}))
+                .with_id("d")
+                .with_depends_on(["b", "c"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    let events = probe.events.lock().unwrap().clone();
+    let pos = |s: &str| events.iter().position(|e| e == s).unwrap();
+    assert!(pos("end:a") < pos("start:b"));
+    assert!(pos("end:a") < pos("start:c"));
+    assert!(pos("end:b") < pos("start:d"));
+    assert!(pos("end:c") < pos("start:d"));
+}
+
+#[tokio::test]
+async fn failed_dependency_skips_transitive_dependents_and_continues_independent_branch() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null).with_id("a"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("c")
+                .with_depends_on(["b"]),
+            Operation::new("sleep", json!({"millis": 1})).with_id("ok"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let b = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "b")
+        .unwrap();
+    let c = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "c")
+        .unwrap();
+    let ok = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "ok")
+        .unwrap();
+    assert!(!b.success);
+    assert!(b.error.as_deref().unwrap().contains("skipped"));
+    assert!(b.error.as_deref().unwrap().contains("a"));
+    assert!(!c.success);
+    assert!(c.error.as_deref().unwrap().contains("skipped"));
+    assert!(ok.success);
+}
+
+#[derive(Deserialize)]
+struct SumInput {
+    a: i64,
+    b: i64,
+}
+struct SumTool;
+impl TypedTool for SumTool {
+    const NAME: &'static str = "sum";
+    const DESCRIPTION: &'static str = "adds two numbers";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = SumInput;
+    type Output = Value;
+    async fn run(&self, input: SumInput) -> Result<Value, ToolError> {
+        Ok(json!({"sum": input.a + input.b}))
+    }
+}
+
+#[tokio::test]
+async fn output_reference_is_resolved_and_type_preserved() {
+    let mut registry = ToolRegistry::new();
+    registry.register(SumTool).unwrap();
+    let engine = ForgeEngine::new(registry, EngineConfig::default());
+    // exact placeholder preserves JSON number type.
+    let mut task = Task::from_json(
+        r#"{
+      "name":"t","mode":"concurrent",
+      "operations":[
+        {"id":"a","tool":"sum","input":{"a":2,"b":3}},
+        {"id":"b","tool":"sum","input":{"a":"{{a.output.sum}}","b":10},"depends_on":["a"]}
+      ]
+    }"#,
+    )
+    .unwrap();
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    let b = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "b")
+        .unwrap();
+    assert_eq!(b.output["sum"], json!(15));
+}
+
+#[tokio::test]
+async fn invalid_reference_fails_operation_and_skips_dependents() {
+    let mut registry = ToolRegistry::new();
+    registry.register(SumTool).unwrap();
+    let engine = ForgeEngine::new(registry, EngineConfig::default());
+    let mut task = Task::from_json(
+        r#"{
+      "name":"t","mode":"concurrent",
+      "operations":[
+        {"id":"a","tool":"sum","input":{"a":1,"b":2}},
+        {"id":"b","tool":"sum","input":{"a":"{{a.output.missing}}","b":1},"depends_on":["a"]},
+        {"id":"c","tool":"sum","input":{"a":1,"b":1},"depends_on":["b"]}
+      ]
+    }"#,
+    )
+    .unwrap();
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let b = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "b")
+        .unwrap();
+    let c = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "c")
+        .unwrap();
+    assert!(!b.success);
+    assert!(
+        b.error.as_deref().unwrap().contains("missing field")
+            || b.error.as_deref().unwrap().contains("reference")
+    );
+    assert!(!c.success);
+    assert!(c.error.as_deref().unwrap().contains("skipped"));
+}

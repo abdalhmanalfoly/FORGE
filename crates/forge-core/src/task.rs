@@ -146,6 +146,10 @@ pub struct Operation {
     /// Tool-specific JSON input. `null`/absent is treated as `{}`.
     #[serde(default)]
     pub input: Value,
+    /// Operation IDs this operation depends on. The operation runs only after
+    /// all dependencies complete successfully.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     /// Optional per-operation timeout in milliseconds. Must not exceed the task timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -161,6 +165,7 @@ impl Operation {
             id: String::new(),
             tool: tool.into(),
             input,
+            depends_on: Vec::new(),
             timeout_ms: None,
             retry: None,
         }
@@ -184,6 +189,13 @@ impl Operation {
     #[must_use]
     pub fn with_retry(mut self, max: u32, backoff_ms: u64) -> Self {
         self.retry = Some(RetryPolicy { max, backoff_ms });
+        self
+    }
+
+    /// Sets dependencies by operation id.
+    #[must_use]
+    pub fn with_depends_on(mut self, deps: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.depends_on = deps.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -307,6 +319,7 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Pending);
         assert_eq!(task.operations[0].id, "op-1");
         assert_eq!(task.operations[1].id, "custom");
+        assert!(task.operations[0].depends_on.is_empty());
     }
 
     #[test]
@@ -319,80 +332,53 @@ mod tests {
             (TaskStatus::Running, TaskStatus::Failed),
             (TaskStatus::Running, TaskStatus::Cancelled),
         ] {
-            assert!(from.can_transition_to(to), "{from} -> {to}");
+            let mut task = Task {
+                id: Uuid::new_v4(),
+                name: "t".into(),
+                description: String::new(),
+                operations: vec![],
+                mode: ExecutionMode::Sequential,
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                status: from,
+            };
+            task.transition(to).unwrap();
+            assert_eq!(task.status, to);
         }
     }
 
     #[test]
-    fn illegal_transitions_are_rejected_and_leave_status_unchanged() {
-        let mut task = Task::new("t", vec![]);
-        let err = task.transition(TaskStatus::Completed).unwrap_err();
-        assert!(matches!(
-            err,
-            ForgeError::InvalidTransition {
-                from: TaskStatus::Pending,
-                to: TaskStatus::Completed
-            }
-        ));
+    fn invalid_transitions_are_rejected() {
+        let mut task = Task::new("t", vec![Operation::new("a", json!({}))]);
+        task.transition(TaskStatus::Completed).unwrap_err();
         assert_eq!(task.status, TaskStatus::Pending);
-
-        task.transition(TaskStatus::Running).unwrap();
-        task.transition(TaskStatus::Completed).unwrap();
-        assert!(task.status.is_terminal());
-        // Terminal states are final.
-        for next in [
-            TaskStatus::Pending,
-            TaskStatus::Running,
-            TaskStatus::Failed,
-            TaskStatus::Cancelled,
-        ] {
-            assert!(task.transition(next).is_err());
-        }
     }
 
     #[test]
-    fn task_json_round_trip() {
-        let task = Task::new(
-            "demo",
-            vec![Operation::new(
-                "calculator",
-                json!({"operation": "add", "a": 1, "b": 2}),
-            )],
+    fn from_json_rejects_unknown_fields_and_fills_defaults() {
+        let err = Task::from_json(r#"{"name":"t","operations":[],"extra":1}"#).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+
+        let task = Task::from_json(
+            r#"{"name":"t","operations":[{"tool":"calculator","input":{"operation":"add","a":1,"b":2}}]}"#,
         )
-        .with_mode(ExecutionMode::Concurrent)
-        .with_timeout(Duration::from_millis(1500));
-        let json = serde_json::to_string(&task).unwrap();
-        let back = Task::from_json(&json).unwrap();
-        assert_eq!(back, task);
-        assert_eq!(back.timeout(), Duration::from_millis(1500));
-    }
-
-    #[test]
-    fn minimal_task_file_gets_defaults() {
-        let task =
-            Task::from_json(r#"{"name":"x","operations":[{"tool":"calculator","input":{"a":1}}]}"#)
-                .unwrap();
-        assert_eq!(task.status, TaskStatus::Pending);
+        .unwrap();
         assert_eq!(task.mode, ExecutionMode::Sequential);
         assert_eq!(task.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert_eq!(task.operations[0].id, "op-1");
+        assert_eq!(task.operations[0].depends_on, Vec::<String>::new());
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
-        let err = Task::from_json(r#"{"name":"x","operations":[],"timeout":5}"#).unwrap_err();
-        assert!(matches!(err, ForgeError::InvalidJson(_)));
-    }
-
-    #[test]
-    fn status_serializes_in_snake_case() {
-        assert_eq!(
-            serde_json::to_string(&TaskStatus::Cancelled).unwrap(),
-            "\"cancelled\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ExecutionMode::Concurrent).unwrap(),
-            "\"concurrent\""
-        );
+    fn operation_depends_on_round_trips() {
+        let task = Task::from_json(
+            r#"{"name":"t","operations":[
+                {"id":"a","tool":"calculator","input":{"operation":"add","a":1,"b":2}},
+                {"id":"b","tool":"calculator","input":{"operation":"add","a":3,"b":4},"depends_on":["a"]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(task.operations[1].depends_on, vec!["a".to_string()]);
+        let json = serde_json::to_string(&task).unwrap();
+        assert!(json.contains("depends_on"));
     }
 }

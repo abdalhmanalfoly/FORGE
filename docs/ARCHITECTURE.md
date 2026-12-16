@@ -58,7 +58,8 @@ sequenceDiagram
 |---|---|
 | Parse | `Task::from_json` (`forge-core/src/task.rs`) |
 | Validate | `ForgeEngine::validate` (`forge-runtime/src/engine.rs`) |
-| Resolve tools | `ToolRegistry::get`, `ForgeEngine::prepare_jobs` |
+| Resolve tools / deps | `ToolRegistry::get`, DAG validation/readiness in `ForgeEngine` |
+| Resolve output refs | `forge-runtime/src/refs.rs` (`{{op.output...}}`) |
 | Check permissions | `validate` (pre-flight) and `executor::execute_one` (re-check) |
 | Schedule | `Scheduler::run` → `run_bounded` (`scheduler.rs`) |
 | Execute | `executor::execute_one` |

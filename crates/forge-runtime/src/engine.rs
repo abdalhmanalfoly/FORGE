@@ -23,15 +23,23 @@
 //! * **Async**: `run` is `async` because it awaits the scheduler (I/O-bound
 //!   tools, timers and cancellation).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
-use forge_core::{ExecutionReport, ForgeError, PermissionSet, Task, TaskStatus, Tool, ToolResult};
+use forge_core::{
+    ExecutionMode, ExecutionReport, ForgeError, PermissionSet, Task, TaskStatus, Tool, ToolResult,
+};
+use serde_json::Value;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::executor::{ExecuteRequest, execute_one};
+use crate::refs::resolve_input;
 use crate::registry::ToolRegistry;
-use crate::scheduler::{Job, Scheduler, Termination};
+use crate::scheduler::{Scheduler, Termination};
 
 /// Upper bound on operations per task, to keep memory use predictable.
 pub const MAX_OPERATIONS_PER_TASK: usize = 1_000;
@@ -128,6 +136,12 @@ impl ForgeEngine {
         }
 
         let mut seen_ids = std::collections::HashSet::new();
+        let mut known_ids = std::collections::HashSet::new();
+        for operation in &task.operations {
+            if !operation.id.is_empty() {
+                known_ids.insert(operation.id.clone());
+            }
+        }
         for operation in &task.operations {
             if operation.id.is_empty() {
                 issues.push(ForgeError::InvalidTask(
@@ -138,6 +152,26 @@ impl ForgeEngine {
                     "duplicate operation id '{}'",
                     operation.id
                 )));
+            }
+
+            let mut seen_dep = std::collections::HashSet::new();
+            for dep in &operation.depends_on {
+                if dep == &operation.id {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' cannot depend on itself",
+                        operation.id
+                    )));
+                } else if !known_ids.contains(dep) {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' depends on unknown operation '{}'",
+                        operation.id, dep
+                    )));
+                } else if !seen_dep.insert(dep.as_str()) {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' has duplicate dependency '{}'",
+                        operation.id, dep
+                    )));
+                }
             }
 
             if let Some(timeout_ms) = operation.timeout_ms {
@@ -194,13 +228,96 @@ impl ForgeEngine {
                 });
             }
 
-            if let Err(source) = tool.validate_input(&operation.input) {
-                issues.push(ForgeError::InvalidInput {
-                    operation: operation.id.clone(),
-                    source,
-                });
+            // If input contains output references ({{op.output...}}), raw schema validation
+            // may fail because placeholders are strings. Defer to runtime after resolution,
+            // where resolved input is validated before execution.
+            if !crate::refs::input_has_references(&operation.input) {
+                if let Err(source) = tool.validate_input(&operation.input) {
+                    issues.push(ForgeError::InvalidInput {
+                        operation: operation.id.clone(),
+                        source,
+                    });
+                }
             }
         }
+        // Dependency cycle detection (Kahn's algorithm). Only meaningful when graph refs are valid.
+        let mut indegree: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut dependents: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        for op in &task.operations {
+            indegree.entry(op.id.as_str()).or_insert(0);
+            dependents.entry(op.id.as_str()).or_default();
+        }
+        let mut has_unknown_or_self = false;
+        for op in &task.operations {
+            let mut seen_dep = std::collections::HashSet::new();
+            for dep in &op.depends_on {
+                if dep == &op.id || !known_ids.contains(dep) || !seen_dep.insert(dep.as_str()) {
+                    has_unknown_or_self = true;
+                    continue;
+                }
+                *indegree.entry(op.id.as_str()).or_insert(0) += 1;
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(op.id.as_str());
+            }
+        }
+        if !has_unknown_or_self {
+            let mut queue: std::collections::VecDeque<&str> = indegree
+                .iter()
+                .filter(|(_, d)| **d == 0)
+                .map(|(id, _)| *id)
+                .collect();
+            let mut visited = 0usize;
+            while let Some(id) = queue.pop_front() {
+                visited += 1;
+                if let Some(children) = dependents.get(id) {
+                    for child in children {
+                        if let Some(d) = indegree.get_mut(child) {
+                            *d -= 1;
+                            if *d == 0 {
+                                queue.push_back(child);
+                            }
+                        }
+                    }
+                }
+            }
+            if visited != task.operations.len() {
+                issues.push(ForgeError::InvalidTask(
+                    "operation dependency graph contains a cycle".into(),
+                ));
+            }
+        }
+
+        // Static reference validation (syntax + unknown op ids + dependency requirement).
+        for op in &task.operations {
+            let dep_set: std::collections::HashSet<&str> =
+                op.depends_on.iter().map(String::as_str).collect();
+            for ref_id in crate::refs::referenced_op_ids(&op.input) {
+                if !known_ids.contains(&ref_id) {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' references unknown operation '{}'",
+                        op.id, ref_id
+                    )));
+                } else if !dep_set.contains(ref_id.as_str()) {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' references output of '{}' but does not declare it in depends_on",
+                        op.id, ref_id
+                    )));
+                }
+            }
+            // Dry resolve to catch malformed/invalid reference syntax. Missing outputs are runtime.
+            let empty: std::collections::HashMap<String, serde_json::Value> =
+                std::collections::HashMap::new();
+            if let Err(e) = crate::refs::resolve_input(&op.id, &op.input, &empty, &known_ids) {
+                let msg = e.to_string();
+                if msg.contains("malformed reference") || msg.contains("invalid reference") {
+                    issues.push(ForgeError::InvalidTask(msg));
+                }
+            }
+        }
+
         issues
     }
 
@@ -240,14 +357,6 @@ impl ForgeEngine {
             return Err(ForgeError::Rejected(issues));
         }
 
-        let jobs = match self.prepare_jobs(task) {
-            Ok(jobs) => jobs,
-            Err(error) => {
-                task.transition(TaskStatus::Failed)?;
-                return Err(error);
-            }
-        };
-
         task.transition(TaskStatus::Running)?;
         let started = Instant::now();
         let deadline = started + task.timeout();
@@ -256,15 +365,12 @@ impl ForgeEngine {
             task_id = %task.id,
             name = %task.name,
             mode = %task.mode,
-            operations = jobs.len(),
+            operations = task.operations.len(),
             concurrency,
             "task started"
         );
 
-        let outcome = self
-            .scheduler
-            .run(jobs, task.mode, &self.permissions, deadline, cancel)
-            .await;
+        let outcome = self.run_dag(task, deadline, cancel, concurrency).await;
 
         let (status, error) = match outcome.termination {
             Termination::Cancelled => {
@@ -296,24 +402,280 @@ impl ForgeEngine {
         ))
     }
 
-    /// Resolves each operation's tool and clones its input into an owned [`Job`].
-    fn prepare_jobs(&self, task: &Task) -> Result<Vec<Job>, ForgeError> {
-        task.operations
+    async fn run_dag(
+        &self,
+        task: &Task,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        concurrency: usize,
+    ) -> crate::scheduler::BatchOutcome {
+        // Effective dependencies. Sequential mode adds an implicit chain while honoring explicit deps.
+        let mut deps: Vec<Vec<String>> = task
+            .operations
             .iter()
-            .map(|operation| {
-                let tool = self
-                    .registry
-                    .get(&operation.tool)
-                    .ok_or_else(|| ForgeError::UnknownTool(operation.tool.clone()))?;
-                Ok(Job {
-                    operation_id: operation.id.clone(),
-                    tool: Arc::clone(tool),
-                    input: operation.input.clone(),
-                    timeout_ms: operation.timeout_ms,
-                    retry: operation.retry,
+            .map(|op| op.depends_on.clone())
+            .collect();
+        if task.mode == ExecutionMode::Sequential {
+            for i in 1..task.operations.len() {
+                let prev = task.operations[i - 1].id.clone();
+                if !deps[i].iter().any(|d| d == &prev) {
+                    deps[i].push(prev);
+                }
+            }
+        }
+
+        let n = task.operations.len();
+        let id_to_index: HashMap<String, usize> = task
+            .operations
+            .iter()
+            .enumerate()
+            .map(|(i, op)| (op.id.clone(), i))
+            .collect();
+        let known_ops: HashSet<String> = id_to_index.keys().cloned().collect();
+
+        let mut indegree: Vec<usize> = vec![0; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, dep_list) in deps.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for dep in dep_list {
+                if !seen.insert(dep.clone()) {
+                    continue;
+                }
+                if let Some(&j) = id_to_index.get(dep) {
+                    indegree[i] += 1;
+                    dependents[j].push(i);
+                }
+            }
+        }
+
+        let mut results: Vec<Option<ToolResult>> = vec![None; n];
+        let mut outputs: HashMap<String, Value> = HashMap::new();
+        let mut blocked_reason: Vec<Option<String>> = vec![None; n];
+        let mut ready: VecDeque<usize> = VecDeque::new();
+        for (i, deg) in indegree.iter().enumerate() {
+            if *deg == 0 {
+                ready.push_back(i);
+            }
+        }
+
+        let mut running: JoinSet<(usize, ToolResult)> = JoinSet::new();
+        let mut index_by_task: HashMap<tokio::task::Id, usize> = HashMap::new();
+        let mut termination = Termination::Completed;
+        let limit = concurrency.max(1);
+
+        loop {
+            while running.len() < limit {
+                let Some(idx) = ready.pop_front() else {
+                    break;
+                };
+                if results[idx].is_some() {
+                    continue;
+                }
+                let op = &task.operations[idx];
+                let tool = match self.registry.get(&op.tool) {
+                    Some(t) => Arc::clone(t),
+                    None => {
+                        results[idx] = Some(ToolResult::failure(
+                            op.id.clone(),
+                            op.tool.clone(),
+                            Duration::ZERO,
+                            format!("unknown tool '{}'", op.tool),
+                        ));
+                        propagate_skip(
+                            idx,
+                            &dependents,
+                            &task.operations,
+                            &mut results,
+                            &mut blocked_reason,
+                            &mut indegree,
+                            &mut ready,
+                        );
+                        continue;
+                    }
+                };
+
+                let resolved_input = match resolve_input(&op.id, &op.input, &outputs, &known_ops) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        results[idx] = Some(ToolResult::failure(
+                            op.id.clone(),
+                            op.tool.clone(),
+                            Duration::ZERO,
+                            e.to_string(),
+                        ));
+                        propagate_skip(
+                            idx,
+                            &dependents,
+                            &task.operations,
+                            &mut results,
+                            &mut blocked_reason,
+                            &mut indegree,
+                            &mut ready,
+                        );
+                        continue;
+                    }
+                };
+                // Re-validate resolved input before execution (dependency outputs are untrusted).
+                if let Err(e) = tool.validate_input(&resolved_input) {
+                    results[idx] = Some(ToolResult::failure(
+                        op.id.clone(),
+                        tool.name().to_owned(),
+                        Duration::ZERO,
+                        format!("invalid input after reference resolution: {e}"),
+                    ));
+                    propagate_skip(
+                        idx,
+                        &dependents,
+                        &task.operations,
+                        &mut results,
+                        &mut blocked_reason,
+                        &mut indegree,
+                        &mut ready,
+                    );
+                    continue;
+                }
+
+                let granted = Arc::clone(&self.permissions);
+                let cancel_for_job = cancel.clone();
+                let op_id = op.id.clone();
+                let timeout_ms = op.timeout_ms;
+                let retry = op.retry;
+                let handle = running.spawn(async move {
+                    let result = execute_one(ExecuteRequest {
+                        operation_id: &op_id,
+                        tool: tool.as_ref(),
+                        input: resolved_input,
+                        granted: &granted,
+                        task_deadline: deadline,
+                        op_timeout_ms: timeout_ms,
+                        retry,
+                        cancel: &cancel_for_job,
+                    })
+                    .await;
+                    (idx, result)
+                });
+                index_by_task.insert(handle.id(), idx);
+            }
+
+            if running.is_empty() {
+                for (i, slot) in results.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let reason = blocked_reason[i].clone().unwrap_or_else(|| {
+                            "not executed: dependency chain did not complete".to_string()
+                        });
+                        let op = &task.operations[i];
+                        *slot = Some(ToolResult::failure(
+                            op.id.clone(),
+                            op.tool.clone(),
+                            Duration::ZERO,
+                            reason,
+                        ));
+                    }
+                }
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => { termination = Termination::Cancelled; break; }
+                _ = tokio::time::sleep_until(deadline) => { termination = Termination::TimedOut; break; }
+                joined = running.join_next_with_id() => {
+                    match joined {
+                        Some(Ok((_task_id, (idx, result)))) => {
+                            let success = result.success;
+                            if success { outputs.insert(task.operations[idx].id.clone(), result.output.clone()); }
+                            results[idx] = Some(result);
+                            if success {
+                                for &dep_idx in &dependents[idx] {
+                                    if results[dep_idx].is_some() { continue; }
+                                    if indegree[dep_idx] > 0 { indegree[dep_idx] -= 1; }
+                                    if indegree[dep_idx] == 0 && blocked_reason[dep_idx].is_none() {
+                                        ready.push_back(dep_idx);
+                                    }
+                                }
+                            } else {
+                                propagate_skip(idx, &dependents, &task.operations, &mut results, &mut blocked_reason, &mut indegree, &mut ready);
+                            }
+                        }
+                        Some(Err(join_error)) => {
+                            let id = join_error.id();
+                            if let Some(&idx) = index_by_task.get(&id) {
+                                let op = &task.operations[idx];
+                                let msg = if join_error.is_panic() { "tool panicked while executing" } else { "tool task was aborted" };
+                                results[idx] = Some(ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, msg));
+                                propagate_skip(idx, &dependents, &task.operations, &mut results, &mut blocked_reason, &mut indegree, &mut ready);
+                            } else {
+                                warn!(error = %join_error, "task join error for unknown operation");
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        if termination != Termination::Completed {
+            running.abort_all();
+            while let Some(joined) = running.join_next().await {
+                if let Ok((idx, result)) = joined {
+                    if results[idx].is_none() {
+                        results[idx] = Some(result);
+                    }
+                }
+            }
+            let reason = match termination {
+                Termination::Cancelled => "not completed: the task was cancelled",
+                Termination::TimedOut => "not completed: the task timed out",
+                _ => "not executed",
+            };
+            for (i, slot) in results.iter_mut().enumerate() {
+                if slot.is_none() {
+                    let op = &task.operations[i];
+                    *slot = Some(ToolResult::failure(
+                        op.id.clone(),
+                        op.tool.clone(),
+                        Duration::ZERO,
+                        reason,
+                    ));
+                }
+            }
+        } else {
+            for (i, slot) in results.iter_mut().enumerate() {
+                if slot.is_none() {
+                    let op = &task.operations[i];
+                    let reason = blocked_reason[i].clone().unwrap_or_else(|| {
+                        "not executed: dependency chain did not complete".to_string()
+                    });
+                    *slot = Some(ToolResult::failure(
+                        op.id.clone(),
+                        op.tool.clone(),
+                        Duration::ZERO,
+                        reason,
+                    ));
+                }
+            }
+        }
+
+        let results = results
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.unwrap_or_else(|| {
+                    let op = &task.operations[i];
+                    ToolResult::failure(
+                        op.id.clone(),
+                        op.tool.clone(),
+                        Duration::ZERO,
+                        "not executed",
+                    )
                 })
             })
-            .collect()
+            .collect();
+
+        crate::scheduler::BatchOutcome {
+            results,
+            termination,
+        }
     }
 }
 
@@ -324,5 +686,55 @@ impl std::fmt::Debug for ForgeEngine {
             .field("permissions", &self.permissions)
             .field("scheduler", &self.scheduler)
             .finish()
+    }
+}
+
+fn propagate_skip(
+    failed_idx: usize,
+    dependents: &[Vec<usize>],
+    ops: &[forge_core::Operation],
+    results: &mut [Option<ToolResult>],
+    blocked_reason: &mut [Option<String>],
+    indegree: &mut [usize],
+    ready: &mut VecDeque<usize>,
+) {
+    let failed_id = ops[failed_idx].id.clone();
+    // BFS over transitive dependents
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &d in &dependents[failed_idx] {
+        queue.push_back(d);
+    }
+    while let Some(idx) = queue.pop_front() {
+        if results[idx].is_some() {
+            continue;
+        }
+        // Keep legacy-compatible wording ("earlier operation failed") while also naming dependency.
+        let reason = format!(
+            "skipped: an earlier operation failed (dependency '{}' did not succeed)",
+            failed_id
+        );
+        if blocked_reason[idx].is_none() {
+            blocked_reason[idx] = Some(reason.clone());
+        }
+        let op = &ops[idx];
+        results[idx] = Some(ToolResult::failure(
+            op.id.clone(),
+            op.tool.clone(),
+            Duration::ZERO,
+            blocked_reason[idx].clone().unwrap(),
+        ));
+        for &child in &dependents[idx] {
+            if results[child].is_none() {
+                if blocked_reason[child].is_none() {
+                    blocked_reason[child] = Some(format!(
+                        "skipped: an earlier operation failed (dependency '{}' did not succeed)",
+                        failed_id
+                    ));
+                }
+                queue.push_back(child);
+            }
+        }
+        indegree[idx] = 0;
+        let _ = ready;
     }
 }

@@ -109,6 +109,14 @@ commands you have reviewed; run the whole runtime in a container/VM with no
 secrets and a read-only root; add `rlimit`s, a process group/cgroup, seccomp or
 a user namespace; or replace the shell tool with purpose-built tools.
 
+## Dependency graph and output passing (v1.2)
+
+* `depends_on` is validated before execution (unknown IDs, self-deps, duplicates, cycles rejected).
+* Output references (`{{op_id.output...}}`) are limited and resolved only from successful dependency outputs.
+* An operation that references another operation's output must declare that dependency in `depends_on` (validated).
+* Resolved inputs are re-validated by the tool before execution; dependency outputs are treated as untrusted data.
+* If a dependency fails, dependents are skipped with explicit reasons; independent branches may continue.
+
 ## Timeouts and retries (v1.1)
 
 * Task timeout remains the global budget (`timeout_ms`, default 30s, max 1h).

@@ -19,6 +19,7 @@
 
 pub mod engine;
 pub mod executor;
+pub mod refs;
 pub mod registry;
 pub mod scheduler;
 
