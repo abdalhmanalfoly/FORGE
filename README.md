@@ -3,7 +3,7 @@
 
 <p align="center">
   <img
-    src="https://drive.google.com/file/d/1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa/view"
+    src="[https://drive.google.com/file/d/1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa/view](https://drive.google.com/file/d/1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa/view?usp=sharing)"
     alt="FORGE — Agent Runtime Engine"
     width="100%"
   >
