@@ -1,16 +1,15 @@
 # FORGE 
 
-
 <p align="center">
   <img
-    src="https://drive.google.com/file/d/1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa/view?usp=sharing"
+    src="https://drive.google.com/uc?export=view&id=1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa"
     alt="FORGE — Agent Runtime Engine"
     width="100%"
   >
 </p>
 
 
-**FORGE ** is a small Rust runtime that executes tools for AI agents in a structured and relatively safe way.
+** FORGE ** is a small Rust runtime that executes tools for AI agents in a structured and relatively safe way.
 
 The core idea: instead of letting an agent run commands/code directly and chaotically, the agent (or a human) submits a **Task** as JSON. The runtime then:
 - parses and validates the task
