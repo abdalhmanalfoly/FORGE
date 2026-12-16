@@ -15,5 +15,5 @@ pub mod filesystem;
 pub mod shell;
 
 pub use calculator::CalculatorTool;
-pub use filesystem::{ListFilesTool, ReadFileTool, Workspace};
+pub use filesystem::{ListFilesTool, ReadFileTool, Workspace, WriteFileTool};
 pub use shell::{ShellPolicy, ShellTool};

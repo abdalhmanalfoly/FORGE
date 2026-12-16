@@ -33,7 +33,7 @@ through CPU or memory use by an allowed command.
 * Task files cannot grant permissions to themselves: there is no such field, and
   unknown fields are rejected.
 
-`filesystem_write` is defined and enforced, but no built-in tool uses it yet.
+`filesystem_write` is defined and enforced. In v1.1 the built-in `write_file` tool uses it and is deny-by-default (requires explicit grant).
 
 ## Filesystem restrictions
 
@@ -50,8 +50,18 @@ through CPU or memory use by an allowed command.
 5. Reads are size-limited (default 1 MiB, max 16 MiB) and must be valid UTF-8;
    listings are capped at 10 000 entries.
 
+`Workspace::resolve_for_write` (used by `write_file`) applies the same workspace
+confinement rules for write targets:
+- rejects traversal/absolute-outside paths and symlink components in existing ancestors
+- requires parent directory to exist (no implicit directory creation)
+- rejects symlink target/final component
+- default mode is **no overwrite** (`create_new` semantics); overwrite happens only
+  when the task explicitly sets `overwrite: true`
+- writes UTF-8 text content only (tool input schema)
+
 Covered by tests: `../` traversal (several shapes), absolute paths outside,
-symlinks to files and directories outside and inside, missing files, wrong kinds.
+symlinks to files and directories outside and inside, missing files, wrong kinds,
+write create/overwrite/deny cases, and permission gating.
 
 **Known limits**
 
@@ -99,6 +109,21 @@ commands you have reviewed; run the whole runtime in a container/VM with no
 secrets and a read-only root; add `rlimit`s, a process group/cgroup, seccomp or
 a user namespace; or replace the shell tool with purpose-built tools.
 
+## Timeouts and retries (v1.1)
+
+* Task timeout remains the global budget (`timeout_ms`, default 30s, max 1h).
+* Operations may set an optional per-operation `timeout_ms`. The effective
+  deadline is `min(task_deadline, operation_deadline)`.
+* Retries are **opt-in** per operation (`retry.max`, `retry.backoff_ms`).
+* Only recoverable tool errors are retried automatically: `ToolError::Io` and
+  `ToolError::CommandTimedOut`.
+* Never retried: permission/validation/input errors (`InvalidInput`,
+  `PermissionDenied`, `PathOutsideWorkspace`, `SymlinkNotAllowed`, etc.).
+* Side-effect safety policy (v1.1): operations using side-effecting tools
+  (`filesystem_write`, `shell_execution`) are rejected at validation when
+  `retry` is configured. This avoids accidental duplicate writes/commands.
+* Cancellation/deadline are respected between attempts and during backoff.
+
 ## Other notes
 
 * The project forbids `unsafe` (`unsafe_code = "forbid"` at workspace level).
@@ -107,4 +132,5 @@ a user namespace; or replace the shell tool with purpose-built tools.
   logged at the default level, but command lines are logged at `debug`.
 * The number of operations (≤ 1000), the task timeout (≤ 1 h), concurrency
   (≤ 256), file size and listing size are all bounded.
+* `write_file` is not atomic and remains subject to TOCTOU race limitations.
 * No dependency audit (`cargo audit`/`cargo deny`) was run in this environment.

@@ -162,6 +162,111 @@ impl Workspace {
         };
         Ok(ResolvedPath { absolute, relative })
     }
+
+    /// Resolves a path intended for file creation/write.
+    ///
+    /// Like [`resolve`], this rejects traversal, outside-root paths, and any
+    /// symlink component in existing ancestor directories. The final component
+    /// may not exist yet (creation case). If the final component exists, this
+    /// method only validates confinement/symlink safety and returns the path;
+    /// the caller decides whether overwriting is allowed.
+    pub async fn resolve_for_write(&self, requested: &str) -> Result<ResolvedPath, ToolError> {
+        if requested.contains('\0') {
+            return Err(ToolError::InvalidInput(
+                "path must not contain NUL bytes".into(),
+            ));
+        }
+        let outside = || ToolError::PathOutsideWorkspace(requested.to_owned());
+
+        let requested_path = Path::new(requested);
+        let relative: &Path = if requested_path.is_absolute() {
+            requested_path
+                .strip_prefix(&*self.root)
+                .map_err(|_| outside())?
+        } else {
+            requested_path
+        };
+
+        let mut parts: Vec<&OsStr> = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => parts.push(name),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if parts.pop().is_none() {
+                        return Err(outside());
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return Err(outside()),
+            }
+        }
+
+        if parts.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "path must refer to a file, not the workspace root".into(),
+            ));
+        }
+
+        let mut absolute = self.root.to_path_buf();
+        for (i, name) in parts.iter().enumerate() {
+            absolute.push(name);
+            let is_last = i + 1 == parts.len();
+            match tokio::fs::symlink_metadata(&absolute).await {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ToolError::SymlinkNotAllowed(requested.to_owned()));
+                }
+                Ok(meta) => {
+                    if !is_last && !meta.is_dir() {
+                        return Err(ToolError::WrongKind {
+                            path: requested.to_owned(),
+                            expected: "directory",
+                        });
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    if is_last {
+                        // Target may not exist yet; parent must already exist.
+                        let parent = absolute.parent().ok_or_else(outside)?;
+                        let parent_meta =
+                            tokio::fs::symlink_metadata(parent).await.map_err(|pe| {
+                                if matches!(
+                                    pe.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                ) {
+                                    ToolError::NotFound(requested.to_owned())
+                                } else {
+                                    ToolError::io(format!("inspecting '{requested}'"), pe)
+                                }
+                            })?;
+                        if parent_meta.file_type().is_symlink() {
+                            return Err(ToolError::SymlinkNotAllowed(requested.to_owned()));
+                        }
+                        if !parent_meta.is_dir() {
+                            return Err(ToolError::WrongKind {
+                                path: requested.to_owned(),
+                                expected: "directory",
+                            });
+                        }
+                        break;
+                    }
+                    return Err(ToolError::NotFound(requested.to_owned()));
+                }
+                Err(e) => return Err(ToolError::io(format!("inspecting '{requested}'"), e)),
+            }
+        }
+
+        let relative = parts
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(ResolvedPath { absolute, relative })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +503,122 @@ impl TypedTool for ReadFileTool {
             path: resolved.relative,
             size_bytes,
             content,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// write_file
+// ---------------------------------------------------------------------------
+
+/// Input for `write_file`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteFileInput {
+    /// File path to create/write, relative to the workspace root.
+    pub path: String,
+    /// UTF-8 text content to write.
+    pub content: String,
+    /// When true, replace an existing regular file. Defaults to false.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Output of `write_file`.
+#[derive(Debug, Serialize)]
+pub struct WriteFileOutput {
+    /// The file path, relative to the workspace root.
+    pub path: String,
+    /// Number of bytes written.
+    pub bytes_written: usize,
+    /// Whether an existing file was overwritten.
+    pub overwritten: bool,
+}
+
+/// Creates or overwrites a UTF-8 text file inside the workspace.
+#[derive(Debug, Clone)]
+pub struct WriteFileTool {
+    workspace: Workspace,
+}
+
+impl WriteFileTool {
+    /// Creates the tool for `workspace`.
+    pub fn new(workspace: Workspace) -> Self {
+        Self { workspace }
+    }
+}
+
+impl TypedTool for WriteFileTool {
+    const NAME: &'static str = "write_file";
+    const DESCRIPTION: &'static str = "Writes a UTF-8 text file inside the workspace (create_new by default; explicit overwrite only)";
+    const PERMISSIONS: &'static [Permission] = &[Permission::FilesystemWrite];
+
+    type Input = WriteFileInput;
+    type Output = WriteFileOutput;
+
+    async fn run(&self, input: WriteFileInput) -> Result<WriteFileOutput, ToolError> {
+        let requested = &input.path;
+        let resolved = self.workspace.resolve_for_write(requested).await?;
+
+        let existing_meta = match tokio::fs::symlink_metadata(&resolved.absolute).await {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ToolError::io(format!("inspecting '{requested}'"), e)),
+        };
+
+        if let Some(meta) = &existing_meta {
+            if meta.file_type().is_symlink() {
+                return Err(ToolError::SymlinkNotAllowed(requested.clone()));
+            }
+            if !meta.is_file() {
+                return Err(ToolError::WrongKind {
+                    path: requested.clone(),
+                    expected: "file",
+                });
+            }
+            if !input.overwrite {
+                return Err(ToolError::AlreadyExists(requested.clone()));
+            }
+        }
+
+        let bytes = input.content.as_bytes();
+        let overwritten = existing_meta.is_some();
+
+        if overwritten {
+            // Explicit overwrite only. TOCTOU note: path checks are not atomic (documented limitation).
+            tokio::fs::write(&resolved.absolute, bytes)
+                .await
+                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
+        } else {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&resolved.absolute)
+                .await
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        ToolError::AlreadyExists(requested.clone())
+                    } else if e.kind() == io::ErrorKind::NotFound {
+                        // Parent missing or invalid path component; resolve_for_write should catch this,
+                        // but keep a clear error if a race occurs.
+                        ToolError::NotFound(requested.clone())
+                    } else {
+                        ToolError::io(format!("writing '{requested}'"), e)
+                    }
+                })?;
+            file.write_all(bytes)
+                .await
+                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
+            file.flush()
+                .await
+                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
+        }
+
+        Ok(WriteFileOutput {
+            path: resolved.relative,
+            bytes_written: bytes.len(),
+            overwritten,
         })
     }
 }
@@ -701,5 +922,133 @@ mod tests {
         assert_eq!(tool.required_permissions(), &[Permission::FilesystemRead]);
         let tool = ListFilesTool::new(f.workspace);
         assert_eq!(tool.required_permissions(), &[Permission::FilesystemRead]);
+    }
+
+    // ----- write_file -----
+
+    async fn write(f: &Fixture, input: Value) -> Result<Value, ToolError> {
+        WriteFileTool::new(f.workspace.clone()).execute(input).await
+    }
+
+    #[tokio::test]
+    async fn write_file_creates_new_file() {
+        let f = fixture();
+        let err = write(&f, json!({"path":"notes/hello.txt","content":"hi"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::NotFound(_)));
+        std::fs::create_dir_all(f.workspace.root().join("notes")).unwrap();
+        let out = write(&f, json!({"path":"notes/hello.txt","content":"hi"}))
+            .await
+            .unwrap();
+        assert_eq!(out["path"], json!("notes/hello.txt"));
+        assert_eq!(out["bytes_written"], json!(2));
+        assert_eq!(out["overwritten"], json!(false));
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.root().join("notes/hello.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_existing_file_without_overwrite() {
+        let f = fixture();
+        let err = write(&f, json!({"path":"README.md","content":"new"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::AlreadyExists(_)), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.root().join("README.md")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_overwrites_only_when_explicit() {
+        let f = fixture();
+        let out = write(
+            &f,
+            json!({"path":"README.md","content":"new","overwrite":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["overwritten"], json!(true));
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.root().join("README.md")).unwrap(),
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_missing_parent_and_traversal() {
+        let f = fixture();
+        let err = write(&f, json!({"path":"missing/file.txt","content":"x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::NotFound(_)), "{err}");
+        let err = write(&f, json!({"path":"../escape.txt","content":"x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PathOutsideWorkspace(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_absolute_paths_outside_workspace() {
+        let f = fixture();
+        let outside = f.outside_dir.join("pwn.txt");
+        let err = write(
+            &f,
+            json!({"path": outside.to_string_lossy(), "content":"x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::PathOutsideWorkspace(_)), "{err}");
+        assert!(!outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_rejects_symlink_parent_and_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let f = fixture();
+        symlink(&f.outside_dir, f.workspace.root().join("outlink")).unwrap();
+        let err = write(&f, json!({"path":"outlink/new.txt","content":"x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::SymlinkNotAllowed(_)), "{err}");
+        assert!(!f.outside_dir.join("new.txt").exists());
+
+        let target = f.workspace.root().join("README.md");
+        symlink(&target, f.workspace.root().join("link.txt")).unwrap();
+        let err = write(
+            &f,
+            json!({"path":"link.txt","content":"x","overwrite":true}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::SymlinkNotAllowed(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_file_allows_empty_content() {
+        let f = fixture();
+        let out = write(&f, json!({"path":"empty.txt","content":""}))
+            .await
+            .unwrap();
+        assert_eq!(out["bytes_written"], json!(0));
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.root().join("empty.txt")).unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_declares_permission_and_rejects_bad_input() {
+        let f = fixture();
+        let tool = WriteFileTool::new(f.workspace.clone());
+        assert_eq!(tool.name(), "write_file");
+        assert_eq!(tool.required_permissions(), &[Permission::FilesystemWrite]);
+        let err = tool.execute(json!({"path":"x.txt"})).await.unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)), "{err}");
     }
 }

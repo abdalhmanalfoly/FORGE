@@ -21,5 +21,5 @@ pub mod tool;
 pub use error::{ForgeError, ToolError};
 pub use permissions::{Permission, PermissionSet};
 pub use result::{ExecutionReport, ExecutionSummary, ToolResult};
-pub use task::{ExecutionMode, Operation, Task, TaskStatus};
+pub use task::{ExecutionMode, Operation, RetryPolicy, Task, TaskStatus};
 pub use tool::{Tool, ToolFuture, TypedTool};

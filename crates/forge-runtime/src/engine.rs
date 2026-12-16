@@ -140,10 +140,51 @@ impl ForgeEngine {
                 )));
             }
 
+            if let Some(timeout_ms) = operation.timeout_ms {
+                if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' timeout_ms must be between 1 and {MAX_TIMEOUT_MS}",
+                        operation.id
+                    )));
+                }
+                // An operation timeout larger than the task timeout is allowed;
+                // the effective deadline is min(task deadline, op deadline).
+            }
+
             let Some(tool) = self.registry.get(&operation.tool) else {
                 issues.push(ForgeError::UnknownTool(operation.tool.clone()));
                 continue;
             };
+
+            if let Some(retry) = operation.retry {
+                if retry.max > 10 {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' retry.max must be <= 10",
+                        operation.id
+                    )));
+                }
+                if retry.backoff_ms > MAX_TIMEOUT_MS {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' retry.backoff_ms must be <= {MAX_TIMEOUT_MS}",
+                        operation.id
+                    )));
+                }
+                // Safety policy: retries are opt-in, but side-effecting operations
+                // (filesystem_write/shell_execution) are rejected by default.
+                let side_effecting = tool.required_permissions().iter().any(|p| {
+                    matches!(
+                        p,
+                        forge_core::Permission::FilesystemWrite
+                            | forge_core::Permission::ShellExecution
+                    )
+                });
+                if side_effecting {
+                    issues.push(ForgeError::InvalidTask(format!(
+                        "operation '{}' configures retry for side-effecting tool '{}'; retries are disabled for side-effecting tools in v1.1",
+                        operation.id, operation.tool
+                    )));
+                }
+            }
 
             let missing = self.permissions.missing(tool.required_permissions());
             if !missing.is_empty() {
@@ -268,6 +309,8 @@ impl ForgeEngine {
                     operation_id: operation.id.clone(),
                     tool: Arc::clone(tool),
                     input: operation.input.clone(),
+                    timeout_ms: operation.timeout_ms,
+                    retry: operation.retry,
                 })
             })
             .collect()
