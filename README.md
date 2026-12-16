@@ -2,12 +2,11 @@
 
 <p align="center">
   <img
-    src="https://drive.google.com/uc?export=view&id=1mjlzdQ8DUQ9zmJ8OufHURy7p08sp6BOa"
+    src="https://drive.google.com/uc?export=view&id=1fGX-aM69FFXG2DVKFhxP1CjiZyBvAWqk"
     alt="FORGE — Agent Runtime Engine"
     width="100%"
   >
 </p>
-
 
 ** FORGE ** is a small Rust runtime that executes tools for AI agents in a structured and relatively safe way.
 
