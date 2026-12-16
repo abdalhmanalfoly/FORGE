@@ -21,10 +21,11 @@ The core idea: instead of letting an agent run commands/code directly and chaoti
 - Extensible tool system:
   - implement `TypedTool` (typed input/output)
   - get a dynamic `Tool` implementation automatically via a blanket impl
-- 4 built-in tools:
+- 5 built-in tools:
   - `calculator`
   - `list_files`
   - `read_file`
+  - `write_file` (workspace-confined, explicit overwrite, requires grant)
   - `shell` (restricted)
 - Permission system (`filesystem_read`, `filesystem_write`, `shell_execution`) with safe defaults (**read-only**)
 - Workspace-confined filesystem access (rejects traversal, outside absolute paths, and symlinks in tool paths)
@@ -172,6 +173,10 @@ Example (`examples/sample_task.json`):
 - `id` (optional): unique operation ID within the task (auto-filled as `op-1`, ... if omitted)
 - `tool` (required): registered tool name
 - `input` (optional): tool-specific JSON input (`null`/missing is treated as `{}` during parsing)
+- `timeout_ms` (optional): per-operation timeout in milliseconds
+- `retry` (optional): retry policy object `{ "max": <u32>, "backoff_ms": <u64> }` (opt-in)
+
+`write_file` input fields: `path` (required), `content` (required UTF-8 string), `overwrite` (optional bool, default `false`).
 
 ### Validation Rules (Important)
 
@@ -179,6 +184,8 @@ Example (`examples/sample_task.json`):
 - Task must contain at least one operation
 - Maximum `1000` operations per task
 - `timeout_ms` must be between `1` and `3_600_000`
+- operation `timeout_ms` (when set) must be between `1` and `3_600_000`
+- operation `retry.max` (when set) must be <= `10` and `retry.backoff_ms` must be <= `3_600_000`
 - Operation IDs must be unique and non-empty
 - Pre-flight validation checks:
   - tool exists
@@ -214,7 +221,7 @@ If validation fails, **nothing executes**.
 
 Available permissions:
 - `filesystem_read` (granted by default)
-- `filesystem_write` (defined, but no built-in tool currently uses it)
+- `filesystem_write` (used by `write_file`; never granted by default)
 - `shell_execution`
 
 Important properties:

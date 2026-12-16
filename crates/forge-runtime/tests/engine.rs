@@ -247,7 +247,17 @@ async fn executor_rechecks_permissions_on_its_own() {
     // executor refuses to run a tool whose permissions are not granted.
     let probe = Probe::default();
     let tool = WriteTool(probe.clone());
-    let result = executor::execute_one("op-1", &tool, Value::Null, &PermissionSet::none()).await;
+    let result = executor::execute_one(executor::ExecuteRequest {
+        operation_id: "op-1",
+        tool: &tool,
+        input: Value::Null,
+        granted: &PermissionSet::none(),
+        task_deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        op_timeout_ms: None,
+        retry: None,
+        cancel: &CancellationToken::new(),
+    })
+    .await;
     assert!(!result.success);
     assert!(
         result
@@ -309,6 +319,196 @@ async fn successful_task_goes_pending_to_completed() {
     assert_eq!(report.status, TaskStatus::Completed);
     assert_eq!(report.summary.succeeded, 2);
     assert!(report.error.is_none());
+}
+
+#[tokio::test]
+async fn operation_timeout_fails_only_that_operation() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 100}))
+                .with_id("slow")
+                .with_timeout_ms(10),
+            Operation::new("sleep", json!({"millis": 1})).with_id("fast"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent)
+    .with_timeout(Duration::from_millis(500));
+
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let slow = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "slow")
+        .unwrap();
+    let fast = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "fast")
+        .unwrap();
+    assert!(!slow.success);
+    assert!(
+        slow.error
+            .as_deref()
+            .unwrap()
+            .contains("operation timed out")
+    );
+    assert_eq!(slow.attempts, 1);
+    assert!(fast.success);
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_deadline_wins_over_longer_operation_timeout() {
+    let (engine, probe) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 500}))
+                .with_id("a")
+                .with_timeout_ms(400),
+            Operation::new("sleep", json!({"millis": 500}))
+                .with_id("b")
+                .with_timeout_ms(400),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent)
+    .with_timeout(Duration::from_millis(50));
+
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert!(report.error.as_deref().unwrap().contains("task timed out"));
+    assert!(report.results.iter().all(|r| !r.success));
+    // Effective deadline is the task deadline (50ms), not the longer per-op timeout (400ms).
+    assert!(report.results.iter().all(|r| {
+        let e = r.error.as_deref().unwrap();
+        e.contains("task deadline reached") || e.contains("task timed out")
+    }));
+    assert_eq!(probe.started(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_operations_have_independent_timeouts() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 100}))
+                .with_id("slow")
+                .with_timeout_ms(10),
+            Operation::new("sleep", json!({"millis": 5}))
+                .with_id("ok")
+                .with_timeout_ms(200),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent)
+    .with_timeout(Duration::from_millis(500));
+    let report = engine.run(&mut task).await.unwrap();
+    let slow = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "slow")
+        .unwrap();
+    let ok = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "ok")
+        .unwrap();
+    assert!(!slow.success);
+    assert!(ok.success);
+}
+
+#[derive(Clone, Default)]
+struct FlakyProbe {
+    attempts: Arc<AtomicUsize>,
+}
+
+#[derive(Deserialize)]
+struct FlakyInput {
+    fail_times: usize,
+}
+
+struct FlakyIoTool(FlakyProbe);
+
+impl TypedTool for FlakyIoTool {
+    const NAME: &'static str = "flaky_io";
+    const DESCRIPTION: &'static str = "Fails with IO then succeeds";
+    const PERMISSIONS: &'static [Permission] = &[];
+    type Input = FlakyInput;
+    type Output = &'static str;
+
+    async fn run(&self, input: FlakyInput) -> Result<&'static str, ToolError> {
+        let n = self.0.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n <= input.fail_times {
+            return Err(ToolError::io("flaky", std::io::Error::other("boom")));
+        }
+        Ok("ok")
+    }
+}
+
+#[tokio::test]
+async fn retry_retries_recoverable_io_failures_and_reports_attempts() {
+    let probe = FlakyProbe::default();
+    let mut registry = ToolRegistry::new();
+    registry.register(FlakyIoTool(probe.clone())).unwrap();
+    let engine = ForgeEngine::new(registry, EngineConfig::default());
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("flaky_io", json!({"fail_times": 2}))
+                .with_id("f")
+                .with_retry(2, 0),
+        ],
+    );
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    assert_eq!(report.results[0].attempts, 3);
+    assert_eq!(probe.attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn retry_does_not_retry_non_retryable_errors() {
+    let mut registry = ToolRegistry::new();
+    registry.register(FailTool).unwrap();
+    let engine = ForgeEngine::new(registry, EngineConfig::default());
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null)
+                .with_id("f")
+                .with_retry(3, 0),
+        ],
+    );
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(report.results[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn retry_policy_validation_rejects_side_effecting_tools() {
+    let mut permissions = PermissionSet::default();
+    permissions.grant(Permission::FilesystemWrite);
+    let (engine, _) = engine_with(2, permissions);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("write", Value::Null)
+                .with_id("w")
+                .with_retry(2, 10),
+        ],
+    );
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.to_string().contains("side-effecting"))
+            );
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
 }
 
 #[tokio::test]

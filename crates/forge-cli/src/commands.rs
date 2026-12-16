@@ -18,7 +18,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forge_core::{ForgeError, Permission, PermissionSet, Task, TaskStatus, ToolError};
 use forge_runtime::{CancellationToken, EngineConfig, ForgeEngine, ToolRegistry};
-use forge_tools::{CalculatorTool, ListFilesTool, ReadFileTool, ShellPolicy, ShellTool, Workspace};
+use forge_tools::{
+    CalculatorTool, ListFilesTool, ReadFileTool, ShellPolicy, ShellTool, Workspace, WriteFileTool,
+};
 use thiserror::Error;
 
 use crate::output;
@@ -136,7 +138,8 @@ pub fn build_engine(opts: &GlobalOpts) -> Result<ForgeEngine, CliError> {
     let mut registry = ToolRegistry::new();
     registry.register(CalculatorTool)?;
     registry.register(ListFilesTool::new(workspace.clone()))?;
-    registry.register(ReadFileTool::new(workspace))?;
+    registry.register(ReadFileTool::new(workspace.clone()))?;
+    registry.register(WriteFileTool::new(workspace))?;
     registry.register(ShellTool::new(shell_policy))?;
 
     Ok(ForgeEngine::new(

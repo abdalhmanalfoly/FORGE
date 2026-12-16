@@ -41,6 +41,13 @@ pub struct ToolResult {
     /// Error message on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Number of execution attempts made (1 when no retry occurred).
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
+}
+
+fn default_attempts() -> u32 {
+    1
 }
 
 impl ToolResult {
@@ -51,6 +58,17 @@ impl ToolResult {
         duration: Duration,
         output: Value,
     ) -> Self {
+        Self::success_with_attempts(operation_id, tool, duration, output, 1)
+    }
+
+    /// A successful result with an explicit attempt count.
+    pub fn success_with_attempts(
+        operation_id: impl Into<String>,
+        tool: impl Into<String>,
+        duration: Duration,
+        output: Value,
+        attempts: u32,
+    ) -> Self {
         Self {
             operation_id: operation_id.into(),
             tool: tool.into(),
@@ -58,6 +76,7 @@ impl ToolResult {
             duration_ms: millis(duration),
             output,
             error: None,
+            attempts: attempts.max(1),
         }
     }
 
@@ -68,6 +87,17 @@ impl ToolResult {
         duration: Duration,
         error: impl Into<String>,
     ) -> Self {
+        Self::failure_with_attempts(operation_id, tool, duration, error, 1)
+    }
+
+    /// A failed result with an explicit attempt count.
+    pub fn failure_with_attempts(
+        operation_id: impl Into<String>,
+        tool: impl Into<String>,
+        duration: Duration,
+        error: impl Into<String>,
+        attempts: u32,
+    ) -> Self {
         Self {
             operation_id: operation_id.into(),
             tool: tool.into(),
@@ -75,6 +105,7 @@ impl ToolResult {
             duration_ms: millis(duration),
             output: Value::Null,
             error: Some(error.into()),
+            attempts: attempts.max(1),
         }
     }
 }

@@ -63,6 +63,10 @@ pub enum ToolError {
         expected: &'static str,
     },
 
+    /// The target file already exists and overwrite was not requested.
+    #[error("path '{0}' already exists")]
+    AlreadyExists(String),
+
     /// The file is larger than the configured read limit.
     #[error("file '{path}' is larger than the {limit} byte limit")]
     FileTooLarge {

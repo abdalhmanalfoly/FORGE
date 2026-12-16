@@ -53,6 +53,10 @@ pub struct Job {
     pub tool: Arc<dyn Tool>,
     /// The tool input.
     pub input: Value,
+    /// Optional per-operation timeout.
+    pub timeout_ms: Option<u64>,
+    /// Optional retry policy.
+    pub retry: Option<forge_core::RetryPolicy>,
 }
 
 /// How a batch of jobs is scheduled.
@@ -192,13 +196,26 @@ async fn run_bounded(
                 break;
             };
             let granted = Arc::clone(granted);
+            let cancel_for_job = cancel.clone();
             let handle = running.spawn(async move {
                 let Job {
                     operation_id,
                     tool,
                     input,
+                    timeout_ms,
+                    retry,
                 } = job;
-                let result = execute_one(&operation_id, tool.as_ref(), input, &granted).await;
+                let result = execute_one(crate::executor::ExecuteRequest {
+                    operation_id: &operation_id,
+                    tool: tool.as_ref(),
+                    input,
+                    granted: &granted,
+                    task_deadline: deadline,
+                    op_timeout_ms: timeout_ms,
+                    retry,
+                    cancel: &cancel_for_job,
+                })
+                .await;
                 (index, result)
             });
             index_by_task.insert(handle.id(), index);

@@ -94,10 +94,17 @@ fn tools_lists_every_tool_with_permissions() {
     let out = forge(&["tools"]);
     assert_eq!(code(&out), 0);
     let text = stdout(&out);
-    for name in ["calculator", "list_files", "read_file", "shell"] {
+    for name in [
+        "calculator",
+        "list_files",
+        "read_file",
+        "write_file",
+        "shell",
+    ] {
         assert!(text.contains(name), "{text}");
     }
     assert!(text.contains("filesystem_read"), "{text}");
+    assert!(text.contains("filesystem_write"), "{text}");
     assert!(text.contains("shell_execution"), "{text}");
     assert!(
         text.contains("Granted permissions: filesystem_read"),
@@ -109,11 +116,14 @@ fn tools_lists_every_tool_with_permissions() {
 fn tools_json_reports_what_is_granted() {
     let value = json(&forge(&["tools", "--format", "json"]));
     let tools = value["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let shell = tools.iter().find(|t| t["name"] == "shell").unwrap();
     assert_eq!(shell["granted"], false);
     let calc = tools.iter().find(|t| t["name"] == "calculator").unwrap();
     assert_eq!(calc["granted"], true);
+    let write = tools.iter().find(|t| t["name"] == "write_file").unwrap();
+    assert_eq!(write["granted"], false);
+    assert_eq!(write["required_permissions"][0], "filesystem_write");
 
     let value = json(&forge(&[
         "tools",
@@ -372,6 +382,112 @@ fn unreadable_or_malformed_task_files_exit_with_2() {
     let out = forge(&["inspect", &task]);
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("surprise"), "{}", stderr(&out));
+}
+
+#[test]
+fn write_file_is_denied_without_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = dir.path().join("task.json");
+    std::fs::write(&task, r#"{"name":"w","operations":[{"tool":"write_file","input":{"path":"out.txt","content":"hi"}}]}"#).unwrap();
+    let out = forge(&[
+        "run",
+        task.to_str().unwrap(),
+        "--workspace",
+        dir.path().to_str().unwrap(),
+    ]);
+    // Rejected before execution because filesystem_write is not granted.
+    let text = stdout(&out);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let c = code(&out);
+    assert!(
+        text.to_lowercase().contains("rejected"),
+        "code={c} stdout={text} stderr={err}"
+    );
+    assert!(
+        text.contains("filesystem_write"),
+        "code={c} stdout={text} stderr={err}"
+    );
+    assert!(!dir.path().join("out.txt").exists());
+    // CLI currently uses exit code 1 for rejected/failed tasks.
+    assert_eq!(c, 1);
+}
+
+#[test]
+fn write_file_writes_when_granted_and_respects_no_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = dir.path().join("task.json");
+    std::fs::write(&task, r#"{"name":"w","operations":[{"tool":"write_file","input":{"path":"out.txt","content":"hi"}}]}"#).unwrap();
+    let out = forge(&[
+        "run",
+        task.to_str().unwrap(),
+        "--workspace",
+        dir.path().to_str().unwrap(),
+        "--grant",
+        "filesystem_write",
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout={} stderr={}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "hi"
+    );
+
+    let out2 = forge(&[
+        "run",
+        task.to_str().unwrap(),
+        "--workspace",
+        dir.path().to_str().unwrap(),
+        "--grant",
+        "filesystem_write",
+    ]);
+    assert_eq!(
+        code(&out2),
+        1,
+        "stdout={} stderr={}",
+        stdout(&out2),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let text = stdout(&out2);
+    assert!(
+        text.contains("already exists") || text.contains("FAILED"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "hi"
+    );
+}
+
+#[test]
+fn write_file_overwrite_requires_explicit_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("out.txt"), "old").unwrap();
+    let task = dir.path().join("task.json");
+    std::fs::write(&task, r#"{"name":"w","operations":[{"tool":"write_file","input":{"path":"out.txt","content":"new","overwrite":true}}]}"#).unwrap();
+    let out = forge(&[
+        "run",
+        task.to_str().unwrap(),
+        "--workspace",
+        dir.path().to_str().unwrap(),
+        "--grant",
+        "filesystem_write",
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout={} stderr={}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "new"
+    );
 }
 
 #[test]

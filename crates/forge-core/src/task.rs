@@ -121,6 +121,19 @@ impl fmt::Display for ExecutionMode {
     }
 }
 
+/// Retry policy for an operation. Retries are opt-in and only apply to
+/// recoverable errors (currently I/O and command timeouts). Validation/permission
+/// errors are never retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    /// Maximum number of retry attempts after the initial attempt.
+    pub max: u32,
+    /// Backoff delay before each retry attempt, in milliseconds.
+    #[serde(default)]
+    pub backoff_ms: u64,
+}
+
 /// One requested tool invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +146,12 @@ pub struct Operation {
     /// Tool-specific JSON input. `null`/absent is treated as `{}`.
     #[serde(default)]
     pub input: Value,
+    /// Optional per-operation timeout in milliseconds. Must not exceed the task timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional retry policy. Retries are opt-in; see docs/SECURITY.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
 }
 
 impl Operation {
@@ -142,6 +161,8 @@ impl Operation {
             id: String::new(),
             tool: tool.into(),
             input,
+            timeout_ms: None,
+            retry: None,
         }
     }
 
@@ -149,6 +170,20 @@ impl Operation {
     #[must_use]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
+        self
+    }
+
+    /// Sets a per-operation timeout in milliseconds.
+    #[must_use]
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Sets a retry policy.
+    #[must_use]
+    pub fn with_retry(mut self, max: u32, backoff_ms: u64) -> Self {
+        self.retry = Some(RetryPolicy { max, backoff_ms });
         self
     }
 }
