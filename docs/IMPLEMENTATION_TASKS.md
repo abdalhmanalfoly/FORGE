@@ -172,7 +172,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Add `depends_on` schema and graph validation  
 **Release:** 1.2  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-007  
 **Files affected:** `crates/forge-core/src/task.rs`, `crates/forge-runtime/src/engine.rs`, `crates/forge-core/src/error.rs`  
 **Objective:** Parse and validate operation dependency graphs before execution.  
@@ -193,7 +193,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Implement DAG-ready scheduler with concurrency limits  
 **Release:** 1.2  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-008  
 **Files affected:** `crates/forge-runtime/src/scheduler.rs`, `crates/forge-runtime/src/engine.rs`  
 **Objective:** Execute dependency-aware operations using ready queue + in-degree tracking.  
@@ -215,7 +215,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Dependency failure propagation and skip semantics  
 **Release:** 1.2  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-009  
 **Files affected:** `crates/forge-runtime/src/scheduler.rs`, `crates/forge-core/src/result.rs`, `crates/forge-cli/src/output.rs`  
 **Objective:** Skip transitive dependents of failed ops while continuing independent branches.  
@@ -236,7 +236,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Safe output passing between operations  
 **Release:** 1.2  
 **Priority:** P1  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-009  
 **Files affected:** `crates/forge-runtime/src/engine.rs` (or new resolver module), `crates/forge-core/src/error.rs`, `crates/forge-core/src/tool.rs` (validation reuse), docs  
 **Objective:** Resolve references from prior successful outputs into dependent op inputs safely.  
@@ -259,7 +259,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Sequential mode compatibility and DAG mode precedence  
 **Release:** 1.2  
 **Priority:** P1  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-009, FORGE-010, FORGE-011  
 **Files affected:** `crates/forge-core/src/task.rs`, `crates/forge-runtime/src/engine.rs`, `docs/ARCHITECTURE.md`, `docs/releases/V1.2.md`  
 **Objective:** Preserve V1.0 mode behavior while supporting explicit dependencies.  
@@ -280,7 +280,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** V1.2 verification, benchmarks, and release docs  
 **Release:** 1.2  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-012  
 **Files affected:** `docs/releases/V1.2.md`, `docs/RELEASE_STATUS.md`, `README.md` (if needed), benchmark notes  
 **Objective:** Prove V1.2 readiness and document behavior/performance.  

@@ -168,6 +168,10 @@ Example (`examples/sample_task.json`):
 - `timeout_ms` (optional): whole-task timeout in milliseconds (default `30000`, max `3_600_000`)
 - `operations` (required): list of operations
 
+V1.2 dependency/output-passing support:
+- `operations[].depends_on` (optional): list of operation IDs that must succeed first
+- output references in operation inputs: `{{op_id.output}}` or `{{op_id.output.path}}` (exact placeholder preserves JSON type; embedded placeholders interpolate as strings)
+
 ### Operation Fields
 
 - `id` (optional): unique operation ID within the task (auto-filled as `op-1`, ... if omitted)
