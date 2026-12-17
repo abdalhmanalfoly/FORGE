@@ -332,25 +332,84 @@ mod tests {
             (TaskStatus::Running, TaskStatus::Failed),
             (TaskStatus::Running, TaskStatus::Cancelled),
         ] {
-            let mut task = Task {
-                id: Uuid::new_v4(),
-                name: "t".into(),
-                description: String::new(),
-                operations: vec![],
-                mode: ExecutionMode::Sequential,
-                timeout_ms: DEFAULT_TIMEOUT_MS,
-                status: from,
-            };
-            task.transition(to).unwrap();
-            assert_eq!(task.status, to);
+            assert!(from.can_transition_to(to), "{from} -> {to}");
         }
     }
 
     #[test]
-    fn invalid_transitions_are_rejected() {
-        let mut task = Task::new("t", vec![Operation::new("a", json!({}))]);
-        task.transition(TaskStatus::Completed).unwrap_err();
+    fn illegal_transitions_are_rejected_and_leave_status_unchanged() {
+        let mut task = Task::new("t", vec![]);
+        let err = task.transition(TaskStatus::Completed).unwrap_err();
+        assert!(matches!(
+            err,
+            ForgeError::InvalidTransition {
+                from: TaskStatus::Pending,
+                to: TaskStatus::Completed
+            }
+        ));
         assert_eq!(task.status, TaskStatus::Pending);
+
+        task.transition(TaskStatus::Running).unwrap();
+        task.transition(TaskStatus::Completed).unwrap();
+        assert!(task.status.is_terminal());
+        // Terminal states are final.
+        for next in [
+            TaskStatus::Pending,
+            TaskStatus::Running,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ] {
+            assert!(task.transition(next).is_err());
+        }
+    }
+
+    #[test]
+    fn task_json_round_trip() {
+        let task = Task::new(
+            "demo",
+            vec![Operation::new(
+                "calculator",
+                json!({"operation": "add", "a": 1, "b": 2}),
+            )],
+        )
+        .with_mode(ExecutionMode::Concurrent)
+        .with_timeout(Duration::from_millis(1500));
+        let json = serde_json::to_string(&task).unwrap();
+        let back = Task::from_json(&json).unwrap();
+        assert_eq!(back, task);
+        assert_eq!(back.timeout(), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn minimal_task_file_gets_defaults() {
+        let task =
+            Task::from_json(r#"{"name":"x","operations":[{"tool":"calculator","input":{"a":1}}]}"#)
+                .unwrap();
+        assert_eq!(task.status, TaskStatus::Pending);
+        assert_eq!(task.mode, ExecutionMode::Sequential);
+        assert_eq!(task.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert_eq!(task.operations[0].id, "op-1");
+        assert!(task.operations[0].depends_on.is_empty());
+        assert!(task.operations[0].timeout_ms.is_none());
+        assert!(task.operations[0].retry.is_none());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let err = Task::from_json(r#"{"name":"x","operations":[],"timeout":5}"#).unwrap_err();
+        assert!(matches!(err, ForgeError::InvalidJson(_)));
+    }
+
+    #[test]
+    fn status_serializes_in_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&TaskStatus::Cancelled).unwrap(),
+            "\"cancelled\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ExecutionMode::Concurrent).unwrap(),
+            "\"concurrent\""
+        );
     }
 
     #[test]
@@ -380,5 +439,7 @@ mod tests {
         assert_eq!(task.operations[1].depends_on, vec!["a".to_string()]);
         let json = serde_json::to_string(&task).unwrap();
         assert!(json.contains("depends_on"));
+        let back = Task::from_json(&json).unwrap();
+        assert_eq!(back.operations[1].depends_on, vec!["a".to_string()]);
     }
 }
