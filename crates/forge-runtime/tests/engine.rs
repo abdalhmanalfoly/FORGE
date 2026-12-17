@@ -1061,3 +1061,220 @@ async fn invalid_reference_fails_operation_and_skips_dependents() {
     assert!(!c.success);
     assert!(c.error.as_deref().unwrap().contains("skipped"));
 }
+
+#[tokio::test]
+async fn sequential_forward_dependency_is_rejected_clearly() {
+    let (engine, _) = engine(2);
+    // op-1 depends on op-2, but in sequential mode op-2 runs after op-1.
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("op-1")
+                .with_depends_on(["op-2"]),
+            Operation::new("sleep", json!({"millis": 1})).with_id("op-2"),
+        ],
+    )
+    .with_mode(ExecutionMode::Sequential);
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            let msg = issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(msg.contains("depends on later operation"), "msg: {msg}");
+            assert!(msg.contains("sequential"), "msg: {msg}");
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    // Must not have executed as a misleading completed run.
+    assert_eq!(task.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn sequential_implicit_cycle_is_rejected_as_effective_graph_conflict() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("a")
+                .with_depends_on(["b"]),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Sequential);
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            let msg = issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                msg.contains("cycle") || msg.contains("later operation"),
+                "msg: {msg}"
+            );
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn multiple_dependencies_where_one_fails_skips_dependent() {
+    let (engine, _) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1})).with_id("ok"),
+            Operation::new("fail", Value::Null).with_id("bad"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("after")
+                .with_depends_on(["ok", "bad"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let after = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "after")
+        .unwrap();
+    assert!(!after.success);
+    let err = after.error.as_deref().unwrap();
+    assert!(err.contains("skipped"));
+    assert!(err.contains("bad"));
+}
+
+#[tokio::test]
+async fn independent_branches_continue_after_failure() {
+    let (engine, probe) = engine(4);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null).with_id("left_fail"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("left_after")
+                .with_depends_on(["left_fail"]),
+            Operation::new("sleep", json!({"millis": 1})).with_id("right_ok"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("right_after")
+                .with_depends_on(["right_ok"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let left_after = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "left_after")
+        .unwrap();
+    let right_after = report
+        .results
+        .iter()
+        .find(|r| r.operation_id == "right_after")
+        .unwrap();
+    assert!(!left_after.success);
+    assert!(right_after.success);
+    // right_ok + right_after ran (sleep tool started count includes them)
+    assert!(probe.started() >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_while_multiple_operations_running() {
+    let (engine, probe) = engine(4);
+    let mut task = sleeps(4, 10_000, ExecutionMode::Concurrent);
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let report = engine.run_with_cancel(&mut task, &token).await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(report.status, TaskStatus::Cancelled);
+    assert_eq!(report.summary.total, 4);
+    // all were started before cancellation (concurrency 4)
+    assert_eq!(probe.started(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_while_multiple_operations_running() {
+    let (engine, probe) = engine(4);
+    let mut task =
+        sleeps(4, 10_000, ExecutionMode::Concurrent).with_timeout(Duration::from_millis(50));
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert!(report.error.as_deref().unwrap().contains("timed out"));
+    assert_eq!(report.summary.total, 4);
+    assert_eq!(probe.started(), 4);
+    // timed out running ops should be reported as failures
+    assert!(report.results.iter().all(|r| !r.success));
+}
+
+#[tokio::test]
+async fn deterministic_result_ordering_matches_task_operations() {
+    let (engine, _) = engine(4);
+    // Mix of success/fail/skip in concurrent mode; results must follow operation order.
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 5})).with_id("z-last-by-name"),
+            Operation::new("fail", Value::Null).with_id("a-fail"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b-skipped")
+                .with_depends_on(["a-fail"]),
+            Operation::new("sleep", json!({"millis": 1})).with_id("c-ok"),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let report = engine.run(&mut task).await.unwrap();
+    let ids: Vec<&str> = report
+        .results
+        .iter()
+        .map(|r| r.operation_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["z-last-by-name", "a-fail", "b-skipped", "c-ok"]);
+}
+
+#[tokio::test]
+async fn no_ready_operations_due_to_invalid_effective_graph_reports_clearly() {
+    // Validation catches the sequential forward-dependency case (which would deadlock
+    // without the effective-graph fix). It must be a clear validation rejection,
+    // not a misleading completed report.
+    let (engine, _) = engine(2);
+    let mut task = Task::from_json(
+        r#"{
+          "name":"t","mode":"sequential",
+          "operations":[
+            {"id":"first","tool":"sleep","input":{"millis":1},"depends_on":["second"]},
+            {"id":"second","tool":"sleep","input":{"millis":1}}
+          ]
+        }"#,
+    )
+    .unwrap();
+    let err = engine.run(&mut task).await.unwrap_err();
+    match err {
+        ForgeError::Rejected(issues) => {
+            let msg = issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                msg.contains("depends on later operation") || msg.contains("cycle"),
+                "msg: {msg}"
+            );
+            assert!(!msg.to_lowercase().contains("completed"));
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    assert_eq!(task.status, TaskStatus::Failed);
+}

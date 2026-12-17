@@ -240,7 +240,42 @@ impl ForgeEngine {
                 }
             }
         }
-        // Dependency cycle detection (Kahn's algorithm). Only meaningful when graph refs are valid.
+        // Build effective dependencies (sequential mode adds implicit chain).
+        let mut effective_deps: Vec<Vec<String>> = task
+            .operations
+            .iter()
+            .map(|op| op.depends_on.clone())
+            .collect();
+        if task.mode == ExecutionMode::Sequential {
+            for i in 1..task.operations.len() {
+                let prev = task.operations[i - 1].id.clone();
+                if !effective_deps[i].iter().any(|d| d == &prev) {
+                    effective_deps[i].push(prev);
+                }
+            }
+            // In sequential mode, an explicit dependency on a later operation conflicts
+            // with the implicit execution chain and must be rejected clearly.
+            let index_by_id: std::collections::HashMap<&str, usize> = task
+                .operations
+                .iter()
+                .enumerate()
+                .map(|(i, o)| (o.id.as_str(), i))
+                .collect();
+            for (i, op) in task.operations.iter().enumerate() {
+                for dep in &op.depends_on {
+                    if let Some(&dep_idx) = index_by_id.get(dep.as_str()) {
+                        if dep_idx >= i {
+                            issues.push(ForgeError::InvalidTask(format!(
+                                "operation '{}' depends on later operation '{}' but task mode is sequential (conflicts with sequential execution order)",
+                                op.id, dep
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dependency cycle detection on EFFECTIVE graph (includes implicit sequential edges).
         let mut indegree: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut dependents: std::collections::HashMap<&str, Vec<&str>> =
             std::collections::HashMap::new();
@@ -248,12 +283,12 @@ impl ForgeEngine {
             indegree.entry(op.id.as_str()).or_insert(0);
             dependents.entry(op.id.as_str()).or_default();
         }
-        let mut has_unknown_or_self = false;
-        for op in &task.operations {
+        let mut has_unknown_or_self_or_dup = false;
+        for (op, dep_list) in task.operations.iter().zip(effective_deps.iter()) {
             let mut seen_dep = std::collections::HashSet::new();
-            for dep in &op.depends_on {
+            for dep in dep_list {
                 if dep == &op.id || !known_ids.contains(dep) || !seen_dep.insert(dep.as_str()) {
-                    has_unknown_or_self = true;
+                    has_unknown_or_self_or_dup = true;
                     continue;
                 }
                 *indegree.entry(op.id.as_str()).or_insert(0) += 1;
@@ -263,7 +298,7 @@ impl ForgeEngine {
                     .push(op.id.as_str());
             }
         }
-        if !has_unknown_or_self {
+        if !has_unknown_or_self_or_dup {
             let mut queue: std::collections::VecDeque<&str> = indegree
                 .iter()
                 .filter(|(_, d)| **d == 0)
@@ -285,7 +320,7 @@ impl ForgeEngine {
             }
             if visited != task.operations.len() {
                 issues.push(ForgeError::InvalidTask(
-                    "operation dependency graph contains a cycle".into(),
+                    "operation dependency graph contains a cycle (including sequential implicit dependencies)".into(),
                 ));
             }
         }
@@ -558,10 +593,18 @@ impl ForgeEngine {
             }
 
             if running.is_empty() {
+                // No ready/running operations but some are unfinished: invalid effective graph
+                // (cycle/deadlock) or missing propagation. Fail clearly.
+                let deadlock = results.iter().any(|r| r.is_none())
+                    && blocked_reason.iter().all(|r| r.is_none());
                 for (i, slot) in results.iter_mut().enumerate() {
                     if slot.is_none() {
                         let reason = blocked_reason[i].clone().unwrap_or_else(|| {
-                            "not executed: dependency chain did not complete".to_string()
+                            if deadlock {
+                                "not executed: invalid effective dependency graph (no ready operations)".to_string()
+                            } else {
+                                "not executed: dependency chain did not complete".to_string()
+                            }
                         });
                         let op = &task.operations[i];
                         *slot = Some(ToolResult::failure(
