@@ -78,6 +78,6 @@ Baseline: V1.0 was audited on `main` (`ea32303`). A Rust toolchain is available 
 - No secret logging (inputs/outputs/env/history/events).
 - No "fixed" claim without regression tests and evidence.
 
-## Known blocker (current)
+## Status (current)
 
-No toolchain blocker in this environment (cargo/rustc/rustfmt available under `C:\Users\A1\.cargo\bin`). V1.3 implementation is in progress on `feature/forge-v1.3`; release completion still requires full gate evidence, docs/release-note updates, PR creation, and self-review (no merge).
+No toolchain blocker in this environment (cargo/rustc/rustfmt available under `C:\Users\A1\.cargo\bin`). V1.3 gate evidence, docs, PR self-review, owner merges, tag, and GitHub Release are complete. No V1.4 work was started.

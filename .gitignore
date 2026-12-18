@@ -1,5 +1,6 @@
 /target
 /.forge/
+/nul
 **/*.rs.bk
 .DS_Store
 .idea/
