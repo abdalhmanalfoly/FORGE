@@ -67,6 +67,12 @@ sequenceDiagram
 | Progress events | `forge-runtime/src/events.rs` (`ProgressEvent`, `run_with_events`) |
 | History | `forge-runtime/src/history.rs` (append/read `.forge/history.jsonl`) |
 
+Progress events are emitted after successful pre-flight validation: one
+`TaskStarted`, one `OperationStarted`/`OperationFinished` pair per operation
+(including pre-spawn failures and dependency skips), then one `TaskFinished`.
+Tasks rejected by pre-flight validation emit no progress events; they are still
+recorded in history.
+
 ## Task state machine
 
 ```text

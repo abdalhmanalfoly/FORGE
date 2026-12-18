@@ -20,7 +20,9 @@ pub enum ProgressEvent {
         mode: ExecutionMode,
         operation_count: usize,
     },
-    /// An operation was scheduled and its tool future spawned.
+    /// An operation was selected for execution. A start is emitted before
+    /// either spawning the tool future or recording a pre-spawn failure/skip,
+    /// so every operation has exactly one matching `OperationFinished`.
     OperationStarted {
         task_id: Uuid,
         operation_id: String,

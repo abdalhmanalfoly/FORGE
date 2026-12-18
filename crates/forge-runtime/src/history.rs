@@ -286,14 +286,24 @@ impl HistoryStore {
         let mut file = File::open(&self.path).map_err(io)?;
         FileExt::lock_shared(&file).map_err(io)?;
         let result = (|| {
-            let mut text = String::new();
-            file.read_to_string(&mut text).map_err(io)?;
+            // A single invalid UTF-8 byte must not make the whole history
+            // unreadable. Parse raw bytes line-by-line so only that line is
+            // counted as malformed.
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(io)?;
             let mut records = Vec::new();
             let mut malformed_lines = 0;
-            for line in text.lines() {
-                if line.trim().is_empty() {
+            for raw_line in bytes.split(|b| *b == b'\n') {
+                if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
                 }
+                let line = match std::str::from_utf8(raw_line) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        malformed_lines += 1;
+                        continue;
+                    }
+                };
                 match serde_json::from_str::<HistoryRecord>(line) {
                     Ok(record) if record.version == HISTORY_VERSION => records.push(record),
                     _ => malformed_lines += 1,
@@ -339,9 +349,14 @@ impl HistoryStore {
             source,
         };
         file.seek(SeekFrom::Start(0)).map_err(io)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text).map_err(io)?;
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        // Retention counts raw lines, including malformed/invalid-UTF-8 ones,
+        // so trimming never depends on the file being valid UTF-8.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io)?;
+        let lines: Vec<&[u8]> = bytes
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
+            .collect();
         let mut start = 0usize;
         if lines.len() > self.max_records {
             start = lines.len() - self.max_records;
@@ -349,8 +364,8 @@ impl HistoryStore {
         // Trim by bytes from the oldest end until the kept region fits.
         let mut kept = &lines[start..];
         loop {
-            let bytes: usize = kept.iter().map(|l| l.len() + 1).sum();
-            if bytes as u64 <= self.max_bytes || start >= lines.len() {
+            let kept_bytes: usize = kept.iter().map(|line| line.len() + 1).sum();
+            if kept_bytes as u64 <= self.max_bytes || start >= lines.len() {
                 break;
             }
             start += 1;
@@ -359,14 +374,14 @@ impl HistoryStore {
         if start == 0 && kept.len() == lines.len() {
             return Ok(());
         }
-        let mut rewritten = String::with_capacity(kept.iter().map(|l| l.len() + 1).sum());
+        let mut rewritten = Vec::with_capacity(kept.iter().map(|line| line.len() + 1).sum());
         for line in kept {
-            rewritten.push_str(line);
-            rewritten.push('\n');
+            rewritten.extend_from_slice(line);
+            rewritten.push(b'\n');
         }
         file.set_len(0).map_err(io)?;
         file.seek(SeekFrom::Start(0)).map_err(io)?;
-        file.write_all(rewritten.as_bytes()).map_err(io)?;
+        file.write_all(&rewritten).map_err(io)?;
         file.flush().map_err(io)?;
         Ok(())
     }
@@ -473,6 +488,52 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(s.read_all().unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn invalid_utf8_lines_are_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        fs::create_dir_all(s.path().parent().unwrap()).unwrap();
+        let mut content = b"not json\n".to_vec();
+        content.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        fs::write(s.path(), content).unwrap();
+
+        let read = s.read_all().unwrap();
+        assert!(read.records.is_empty());
+        assert_eq!(read.malformed_lines, 2);
+
+        // A later append must not fail while trimming a file containing bytes
+        // that are not valid UTF-8.
+        let task = task();
+        s.append(&HistoryRecord::from_report(
+            &task,
+            &report(&task),
+            &PermissionSet::default(),
+        ))
+        .unwrap();
+        let read = s.read_all().unwrap();
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.malformed_lines, 2);
+    }
+
+    #[test]
+    fn retention_trim_works_with_invalid_utf8_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path()).with_limits(u64::MAX, 1);
+        let task = task();
+        let rec = HistoryRecord::from_report(&task, &report(&task), &PermissionSet::default());
+        fs::create_dir_all(s.path().parent().unwrap()).unwrap();
+        let mut content = vec![0xff, b'\n'];
+        content.extend_from_slice(serde_json::to_string(&rec).unwrap().as_bytes());
+        content.push(b'\n');
+        fs::write(s.path(), content).unwrap();
+
+        // This append trims the invalid line while rewriting the retained file.
+        s.append(&rec).unwrap();
+        let read = s.read_all().unwrap();
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.malformed_lines, 0);
     }
 
     #[test]

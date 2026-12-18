@@ -313,7 +313,7 @@ fn history_store(opts: &GlobalOpts) -> Result<HistoryStore, CliError> {
 fn cmd_history(opts: &GlobalOpts, limit: usize) -> Result<ExitCode, CliError> {
     let store = history_store(opts)?;
     let read = store.read_all()?;
-    let newest: Vec<HistoryRecord> = read.records.into_iter().rev().take(limit.max(1)).collect();
+    let newest: Vec<HistoryRecord> = read.records.into_iter().rev().take(limit).collect();
     let text = match opts.format {
         OutputFormat::Text => output::render_history(&newest, read.malformed_lines),
         OutputFormat::Json => {

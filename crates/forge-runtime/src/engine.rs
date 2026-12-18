@@ -543,6 +543,9 @@ impl ForgeEngine {
         let mut results: Vec<Option<ToolResult>> = vec![None; n];
         let mut outputs: HashMap<String, Value> = HashMap::new();
         let mut blocked_reason: Vec<Option<String>> = vec![None; n];
+        // Every operation gets exactly one started/finished pair, including
+        // pre-spawn failures and skips that never reach a tool future.
+        let mut started: Vec<bool> = vec![false; n];
         let mut ready: VecDeque<usize> = VecDeque::new();
         for (i, deg) in indegree.iter().enumerate() {
             if *deg == 0 {
@@ -573,6 +576,7 @@ impl ForgeEngine {
                             Duration::ZERO,
                             format!("unknown tool '{}'", op.tool),
                         );
+                        emit_started_once(&events, task.id, op, &mut started[idx]);
                         emit_finished(&events, task.id, &r, false);
                         results[idx] = Some(r);
                         propagate_skip(
@@ -583,6 +587,7 @@ impl ForgeEngine {
                                 results: &mut results,
                                 blocked_reason: &mut blocked_reason,
                                 indegree: &mut indegree,
+                                started: &mut started,
                             },
                             &events,
                             task.id,
@@ -600,6 +605,7 @@ impl ForgeEngine {
                             Duration::ZERO,
                             e.to_string(),
                         );
+                        emit_started_once(&events, task.id, op, &mut started[idx]);
                         emit_finished(&events, task.id, &r, false);
                         results[idx] = Some(r);
                         propagate_skip(
@@ -610,6 +616,7 @@ impl ForgeEngine {
                                 results: &mut results,
                                 blocked_reason: &mut blocked_reason,
                                 indegree: &mut indegree,
+                                started: &mut started,
                             },
                             &events,
                             task.id,
@@ -625,6 +632,7 @@ impl ForgeEngine {
                         Duration::ZERO,
                         format!("invalid input after reference resolution: {e}"),
                     );
+                    emit_started_once(&events, task.id, op, &mut started[idx]);
                     emit_finished(&events, task.id, &r, false);
                     results[idx] = Some(r);
                     propagate_skip(
@@ -635,6 +643,7 @@ impl ForgeEngine {
                             results: &mut results,
                             blocked_reason: &mut blocked_reason,
                             indegree: &mut indegree,
+                            started: &mut started,
                         },
                         &events,
                         task.id,
@@ -647,14 +656,7 @@ impl ForgeEngine {
                 let op_id = op.id.clone();
                 let timeout_ms = op.timeout_ms;
                 let retry = op.retry;
-                events::emit(
-                    &events,
-                    ProgressEvent::OperationStarted {
-                        task_id: task.id,
-                        operation_id: op.id.clone(),
-                        tool: op.tool.clone(),
-                    },
-                );
+                emit_started_once(&events, task.id, op, &mut started[idx]);
                 let handle = running.spawn(async move {
                     let result = execute_one(ExecuteRequest {
                         operation_id: &op_id,
@@ -693,8 +695,9 @@ impl ForgeEngine {
                             Duration::ZERO,
                             reason,
                         );
-                        // These operations were never scheduled; report them as
-                        // skipped so observers see one finish per operation.
+                        // These operations were never scheduled; report a
+                        // paired start/finish so observers can track them.
+                        emit_started_once(&events, task.id, op, &mut started[i]);
                         emit_finished(&events, task.id, &r, true);
                         *slot = Some(r);
                     }
@@ -730,6 +733,7 @@ impl ForgeEngine {
                                         results: &mut results,
                                         blocked_reason: &mut blocked_reason,
                                         indegree: &mut indegree,
+                                        started: &mut started,
                                     },
                                     &events,
                                     task.id,
@@ -752,6 +756,7 @@ impl ForgeEngine {
                                         results: &mut results,
                                         blocked_reason: &mut blocked_reason,
                                         indegree: &mut indegree,
+                                        started: &mut started,
                                     },
                                     &events,
                                     task.id,
@@ -824,6 +829,7 @@ impl ForgeEngine {
                 let op = &task.operations[i];
                 let skipped = reason.contains("skipped");
                 let r = ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, reason);
+                emit_started_once(&events, task.id, op, &mut started[i]);
                 emit_finished(&events, task.id, &r, skipped);
                 *slot = Some(r);
             }
@@ -862,6 +868,28 @@ impl std::fmt::Debug for ForgeEngine {
     }
 }
 
+/// Emits at most one `OperationStarted` for an operation, even when it fails
+/// before a tool future is spawned or is skipped by dependency propagation.
+fn emit_started_once(
+    events: &Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    task_id: Uuid,
+    op: &forge_core::Operation,
+    already_started: &mut bool,
+) {
+    if *already_started {
+        return;
+    }
+    *already_started = true;
+    events::emit(
+        events,
+        ProgressEvent::OperationStarted {
+            task_id,
+            operation_id: op.id.clone(),
+            tool: op.tool.clone(),
+        },
+    );
+}
+
 fn emit_finished(
     events: &Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     task_id: Uuid,
@@ -892,6 +920,7 @@ struct SkipState<'a> {
     results: &'a mut [Option<ToolResult>],
     blocked_reason: &'a mut [Option<String>],
     indegree: &'a mut [usize],
+    started: &'a mut [bool],
 }
 
 fn propagate_skip(
@@ -927,6 +956,7 @@ fn propagate_skip(
             Duration::ZERO,
             state.blocked_reason[idx].clone().unwrap(),
         );
+        emit_started_once(events, task_id, op, &mut state.started[idx]);
         emit_finished(events, task_id, &r, true);
         state.results[idx] = Some(r);
         for &child in &dependents[idx] {
