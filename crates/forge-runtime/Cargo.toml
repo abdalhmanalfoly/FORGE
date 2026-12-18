@@ -8,13 +8,18 @@ license.workspace = true
 
 [dependencies]
 forge-core.workspace = true
+fs4 = "0.13"
+serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 forge-tools.workspace = true
+schemars = { version = "0.8", features = ["derive"] }
 serde.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt"] }

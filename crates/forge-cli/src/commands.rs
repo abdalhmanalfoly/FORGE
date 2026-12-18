@@ -17,7 +17,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forge_core::{ForgeError, Permission, PermissionSet, Task, TaskStatus, ToolError};
-use forge_runtime::{CancellationToken, EngineConfig, ForgeEngine, ToolRegistry};
+use forge_runtime::{
+    CancellationToken, EngineConfig, ForgeEngine, HistoryError, HistoryRecord, HistoryStore,
+    ProgressEvent, ToolRegistry,
+};
 use forge_tools::{
     CalculatorTool, ListFilesTool, ReadFileTool, ShellPolicy, ShellTool, Workspace, WriteFileTool,
 };
@@ -45,6 +48,9 @@ pub enum CliError {
 
     #[error("cannot write output: {0}")]
     Output(#[from] io::Error),
+
+    #[error("cannot access execution history: {0}")]
+    History(#[from] HistoryError),
 }
 
 /// FORGE MINI: a small local runtime that executes tools for AI agents.
@@ -89,6 +95,18 @@ pub struct GlobalOpts {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
+    /// Live progress on stderr. Enabled by default in text mode; use
+    /// `--progress` in JSON mode or `--progress=false` to turn it off.
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL"
+    )]
+    pub progress: Option<bool>,
+
     /// Increase log verbosity on stderr (-v info, -vv debug, -vvv trace).
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
@@ -112,10 +130,27 @@ pub enum Command {
         /// Path to the task JSON file
         file: PathBuf,
     },
-    /// Validate a task file without executing it
+    /// Validate a task file without executing it, or print input schemas
     Inspect {
-        /// Path to the task JSON file
-        file: PathBuf,
+        /// Print JSON Schema for tool inputs instead of validating a task
+        #[arg(long)]
+        schema: bool,
+        /// Restrict `--schema` output to one registered tool
+        #[arg(long, requires = "schema")]
+        tool: Option<String>,
+        /// Path to the task JSON file (required unless `--schema` is used)
+        file: Option<PathBuf>,
+    },
+    /// List execution history from `.forge/history.jsonl` (never executes tools)
+    History {
+        /// Maximum number of records to show (newest first)
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one history record by ID or unique prefix (display only, no execution)
+    Replay {
+        /// Full history record ID or unique prefix
+        id: String,
     },
     /// Show version information
     Version,
@@ -157,7 +192,11 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
     match &cli.command {
         Command::Tools => cmd_tools(opts),
         Command::Run { file } => cmd_run(opts, file).await,
-        Command::Inspect { file } => cmd_inspect(opts, file),
+        Command::Inspect { schema, tool, file } => {
+            cmd_inspect(opts, *schema, tool.as_deref(), file.as_deref())
+        }
+        Command::History { limit } => cmd_history(opts, *limit),
+        Command::Replay { id } => cmd_replay(opts, id),
         Command::Version => cmd_version(opts),
     }
 }
@@ -185,6 +224,26 @@ fn print(text: &str) -> Result<(), CliError> {
     }
 }
 
+/// Progress defaults to on for text output and off for JSON output. JSON
+/// always stays machine-safe because progress never touches stdout.
+fn progress_enabled(opts: &GlobalOpts) -> bool {
+    opts.progress.unwrap_or(opts.format == OutputFormat::Text)
+}
+
+/// Drains the event channel on a blocking thread and prints each event to
+/// stderr (never stdout). A closed downstream pipe is ignored.
+fn spawn_progress_sink(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ProgressEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || {
+        while let Some(event) = rx.blocking_recv() {
+            let line = output::render_progress(&event);
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{line}");
+        }
+    })
+}
+
 fn cmd_tools(opts: &GlobalOpts) -> Result<ExitCode, CliError> {
     let engine = build_engine(opts)?;
     let text = match opts.format {
@@ -195,9 +254,40 @@ fn cmd_tools(opts: &GlobalOpts) -> Result<ExitCode, CliError> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_inspect(opts: &GlobalOpts, file: &Path) -> Result<ExitCode, CliError> {
-    let task = load_task(file)?;
+fn cmd_inspect(
+    opts: &GlobalOpts,
+    schema: bool,
+    tool: Option<&str>,
+    file: Option<&Path>,
+) -> Result<ExitCode, CliError> {
     let engine = build_engine(opts)?;
+
+    if schema {
+        let (value, found) = output::schema_json(&engine, tool);
+        // Schemas are machine-readable in both output modes; text mode only
+        // changes the surrounding heading, never the JSON value itself.
+        let text = match opts.format {
+            OutputFormat::Text => format!("Tool input schemas (JSON Schema draft-07)\n{value}"),
+            OutputFormat::Json => serde_json::to_string_pretty(&value)?,
+        };
+        print(&text)?;
+        return Ok(if found {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let Some(file) = file else {
+        return Err(CliError::ReadTask {
+            path: PathBuf::new(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a task file is required unless --schema is used",
+            ),
+        });
+    };
+    let task = load_task(file)?;
     let issues = engine.validate(&task);
 
     let text = match opts.format {
@@ -214,9 +304,65 @@ fn cmd_inspect(opts: &GlobalOpts, file: &Path) -> Result<ExitCode, CliError> {
     })
 }
 
+/// History lives inside the canonical workspace root.
+fn history_store(opts: &GlobalOpts) -> Result<HistoryStore, CliError> {
+    let workspace = Workspace::new(&opts.workspace).map_err(CliError::Workspace)?;
+    Ok(HistoryStore::new(workspace.root()))
+}
+
+fn cmd_history(opts: &GlobalOpts, limit: usize) -> Result<ExitCode, CliError> {
+    let store = history_store(opts)?;
+    let read = store.read_all()?;
+    let newest: Vec<HistoryRecord> = read.records.into_iter().rev().take(limit.max(1)).collect();
+    let text = match opts.format {
+        OutputFormat::Text => output::render_history(&newest, read.malformed_lines),
+        OutputFormat::Json => {
+            serde_json::to_string_pretty(&output::history_json(&newest, read.malformed_lines))?
+        }
+    };
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_replay(opts: &GlobalOpts, id: &str) -> Result<ExitCode, CliError> {
+    let store = history_store(opts)?;
+    let record = store.find(id)?;
+    if let Some(record) = record.as_ref() {
+        let text = match opts.format {
+            OutputFormat::Text => output::render_replay(record),
+            OutputFormat::Json => serde_json::to_string_pretty(&output::replay_json(record))?,
+        };
+        print(&text)?;
+        Ok(ExitCode::SUCCESS)
+    } else {
+        let text = match opts.format {
+            OutputFormat::Text => format!("No history record matching '{id}'."),
+            OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+                "found": false,
+                "id": id,
+            }))?,
+        };
+        print(&text)?;
+        Ok(ExitCode::from(1))
+    }
+}
+
+/// Records an audit entry without ever failing the user's task because of an
+/// observability problem.
+async fn record_history(store: &HistoryStore, record: HistoryRecord) {
+    let store = store.clone();
+    let handle = tokio::task::spawn_blocking(move || store.append(&record));
+    match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: could not write execution history: {error}"),
+        Err(error) => eprintln!("warning: history writer stopped: {error}"),
+    }
+}
+
 async fn cmd_run(opts: &GlobalOpts, file: &Path) -> Result<ExitCode, CliError> {
     let mut task = load_task(file)?;
     let engine = build_engine(opts)?;
+    let history = history_store(opts)?;
 
     // Ctrl-C cancels the running task instead of killing the process abruptly.
     let cancel = CancellationToken::new();
@@ -229,8 +375,26 @@ async fn cmd_run(opts: &GlobalOpts, file: &Path) -> Result<ExitCode, CliError> {
         });
     }
 
-    match engine.run_with_cancel(&mut task, &cancel).await {
+    let outcome = if progress_enabled(opts) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = spawn_progress_sink(rx);
+        let result = engine
+            .run_with_cancel_and_events(&mut task, &cancel, tx)
+            .await;
+        // The sender is dropped when `run_*` returns, so the sink drains and exits.
+        let _ = sink.await;
+        result
+    } else {
+        engine.run_with_cancel(&mut task, &cancel).await
+    };
+
+    match outcome {
         Ok(report) => {
+            record_history(
+                &history,
+                HistoryRecord::from_report(&task, &report, engine.permissions()),
+            )
+            .await;
             let text = match opts.format {
                 OutputFormat::Text => output::render_report(&report),
                 OutputFormat::Json => serde_json::to_string_pretty(&report)?,
@@ -243,6 +407,11 @@ async fn cmd_run(opts: &GlobalOpts, file: &Path) -> Result<ExitCode, CliError> {
             })
         }
         Err(ForgeError::Rejected(issues)) => {
+            record_history(
+                &history,
+                HistoryRecord::rejected(&task, engine.permissions()),
+            )
+            .await;
             let text = match opts.format {
                 OutputFormat::Text => output::render_rejection(&task, &issues),
                 OutputFormat::Json => {

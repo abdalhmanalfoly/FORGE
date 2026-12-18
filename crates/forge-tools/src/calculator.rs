@@ -14,10 +14,11 @@
 //!   reason for it to be anything but trivially `async`.
 
 use forge_core::{Permission, ToolError, TypedTool};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The arithmetic operation to perform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Operator {
     /// `a + b`
@@ -35,7 +36,7 @@ pub enum Operator {
 }
 
 /// Input for [`CalculatorTool`]: `{"operation": "multiply", "a": 10, "b": 5}`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CalculatorInput {
     /// Operation to perform.

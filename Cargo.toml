@@ -12,7 +12,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "FORGE MINI: a small Rust runtime that executes tools for AI agents"
 
 [workspace.dependencies]
 # Internal crates

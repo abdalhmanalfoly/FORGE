@@ -181,6 +181,81 @@ fn inspect_reports_every_problem_and_exits_1() {
 }
 
 #[test]
+fn inspect_schema_is_valid_json_for_all_and_one_tool() {
+    let out = forge(&["--format", "json", "inspect", "--schema"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["$schema"], "http://json-schema.org/draft-07/schema#");
+    let tools = value["tools"].as_object().unwrap();
+    for name in [
+        "calculator",
+        "list_files",
+        "read_file",
+        "shell",
+        "write_file",
+    ] {
+        assert_eq!(tools[name]["type"], "object", "missing schema for {name}");
+    }
+    assert_eq!(tools["calculator"]["additionalProperties"], false);
+    assert!(tools["calculator"]["definitions"]["Operator"].is_object());
+
+    let out = forge(&[
+        "--format",
+        "json",
+        "inspect",
+        "--schema",
+        "--tool",
+        "calculator",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let one = json(&out);
+    assert_eq!(one["tool"], "calculator");
+    assert_eq!(one["schema"], tools["calculator"]);
+
+    let out = forge(&["--format", "json", "inspect", "--schema", "--tool", "nope"]);
+    assert_eq!(code(&out), 1);
+    assert_eq!(json(&out)["error"], "unknown tool 'nope'");
+}
+
+#[test]
+fn schema_required_fields_match_runtime_validation() {
+    let schema = json(&forge(&[
+        "--format",
+        "json",
+        "inspect",
+        "--schema",
+        "--tool",
+        "calculator",
+    ]))["schema"]
+        .clone();
+    let required = schema["required"].as_array().unwrap();
+    for field in ["operation", "a", "b"] {
+        assert!(required.iter().any(|name| name == field), "missing {field}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing = write_task(
+        &dir,
+        r#"{"name":"bad","operations":[{"tool":"calculator","input":{"operation":"add","a":1}}]}"#,
+    );
+    let out = forge(&["inspect", &missing]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stdout(&out).contains("missing field `b`"),
+        "{}",
+        stdout(&out)
+    );
+
+    let valid = write_task(
+        &dir,
+        r#"{"name":"good","operations":[{"tool":"calculator","input":{"operation":"add","a":1,"b":2}}]}"#,
+    );
+    let out = forge(&["inspect", &valid]);
+    assert_eq!(code(&out), 0, "{}", stdout(&out));
+    assert!(stdout(&out).contains("valid"), "{}", stdout(&out));
+}
+
+#[test]
 fn run_executes_the_sample_task_and_prints_a_report() {
     let out = forge(&["--workspace", &root_arg(), "run", &sample_path()]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -488,6 +563,172 @@ fn write_file_overwrite_requires_explicit_flag() {
         std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
         "new"
     );
+}
+
+#[test]
+fn text_run_shows_live_progress_on_stderr() {
+    let out = forge(&["--workspace", &root_arg(), "run", &sample_path()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("started 3 operation(s)"), "{err}");
+    assert!(err.contains("list-workspace"), "{err}");
+    assert!(
+        err.contains("task completed: 3 succeeded, 0 failed"),
+        "{err}"
+    );
+    // Progress never leaks file contents onto stderr.
+    assert!(!err.contains("FORGE MINI"), "{err}");
+}
+
+#[test]
+fn json_run_with_progress_keeps_stdout_machine_safe() {
+    let out = forge(&[
+        "--workspace",
+        &root_arg(),
+        "--format",
+        "json",
+        "--progress",
+        "run",
+        &sample_path(),
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["status"], "completed");
+    let err = stderr(&out);
+    assert!(err.contains("started 3 operation(s)"), "{err}");
+    assert!(!err.contains("FORGE MINI"), "{err}");
+}
+
+#[test]
+fn progress_can_be_disabled() {
+    let out = forge(&[
+        "--workspace",
+        &root_arg(),
+        "--progress=false",
+        "run",
+        &sample_path(),
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("started 3 operation(s)"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn history_records_runs_and_stays_metadata_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let task = write_task(
+        &dir,
+        r#"{"name":"hist","operations":[{"id":"sum","tool":"calculator","input":{"operation":"add","a":1,"b":2}}]}"#,
+    );
+    let out = forge(&["--workspace", &ws, "run", &task]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let out = forge(&["--workspace", &ws, "--format", "json", "history"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let value = json(&out);
+    let records = value["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "completed");
+    assert_eq!(records[0]["task"]["name"], "hist");
+    assert_eq!(records[0]["operations"][0]["tool"], "calculator");
+    assert!(records[0]["operations"][0]["output"].is_null());
+    assert!(records[0]["operations"][0]["input"].is_null());
+    let text = stdout(&out);
+    assert!(!text.contains("SUPER_SECRET"), "{text}");
+
+    let out = forge(&["--workspace", &ws, "history"]);
+    assert_eq!(code(&out), 0);
+    assert!(stdout(&out).contains("forge replay"), "{}", stdout(&out));
+}
+
+#[test]
+fn replay_is_display_only_and_never_executes_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let task = write_task(
+        &dir,
+        r#"{"name":"replay-test","operations":[{"id":"w","tool":"write_file","input":{"path":"created.txt","content":"hi"}}]}"#,
+    );
+    let out = forge(&[
+        "--workspace",
+        &ws,
+        "--grant",
+        "filesystem_write",
+        "run",
+        &task,
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.path().join("created.txt").exists());
+
+    let history = json(&forge(&["--workspace", &ws, "--format", "json", "history"]));
+    let id = history["records"][0]["id"].as_str().unwrap().to_owned();
+
+    // Remove the side effect so a re-run would be observable.
+    std::fs::remove_file(dir.path().join("created.txt")).unwrap();
+    let out = forge(&["--workspace", &ws, "replay", &id]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("replay-test"), "{text}");
+    assert!(text.contains("Display only"), "{text}");
+    assert!(
+        !dir.path().join("created.txt").exists(),
+        "replay must not execute the original task"
+    );
+
+    let out = forge(&["--workspace", &ws, "--format", "json", "replay", &id]);
+    let value = json(&out);
+    assert_eq!(value["found"], true);
+    assert_eq!(value["reexecution_supported"], false);
+}
+
+#[test]
+fn replay_missing_id_exits_1_without_executing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let out = forge(&[
+        "--workspace",
+        &ws,
+        "replay",
+        "00000000-0000-0000-0000-000000000000",
+    ]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stdout(&out).contains("No history record"),
+        "{}",
+        stdout(&out)
+    );
+    let out = forge(&[
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+        "replay",
+        "00000000-0000-0000-0000-000000000000",
+    ]);
+    assert_eq!(code(&out), 1);
+    assert_eq!(json(&out)["found"], false);
+}
+
+#[test]
+fn history_tolerates_malformed_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let forge_dir = dir.path().join(".forge");
+    std::fs::create_dir(&forge_dir).unwrap();
+    std::fs::write(
+        forge_dir.join("history.jsonl"),
+        "garbage\n{\"version\":999}\n",
+    )
+    .unwrap();
+    let out = forge(&["--workspace", &ws, "--format", "json", "history"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let value = json(&out);
+    assert_eq!(value["records"].as_array().unwrap().len(), 0);
+    assert_eq!(value["malformed_lines"], 2);
 }
 
 #[test]

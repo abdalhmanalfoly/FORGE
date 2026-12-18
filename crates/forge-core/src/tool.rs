@@ -30,9 +30,10 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::ToolError;
 use crate::permissions::Permission;
@@ -64,6 +65,14 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// JSON Schema describing this tool's accepted input.
+    ///
+    /// The default is deliberately permissive for hand-written [`Tool`]
+    /// implementations; [`TypedTool`] derives it from its `Input` type.
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
     /// Runs the tool.
     fn execute(&self, input: Value) -> ToolFuture<'_>;
 }
@@ -77,8 +86,9 @@ pub trait TypedTool: Send + Sync {
     /// Permissions the tool requires.
     const PERMISSIONS: &'static [Permission];
 
-    /// Deserialized from the operation's JSON input.
-    type Input: DeserializeOwned + Send + 'static;
+    /// Deserialized from the operation's JSON input. The same type drives both
+    /// runtime validation and the published JSON Schema, so they cannot drift.
+    type Input: DeserializeOwned + JsonSchema + Send + 'static;
     /// Serialized into the result's `output`.
     type Output: Serialize + Send + 'static;
 
@@ -128,6 +138,11 @@ impl<T: TypedTool> Tool for T {
         self.check(&typed)
     }
 
+    fn input_schema(&self) -> Value {
+        serde_json::to_value(schemars::schema_for!(T::Input))
+            .expect("schemars output is always serializable")
+    }
+
     fn execute(&self, input: Value) -> ToolFuture<'_> {
         Box::pin(async move {
             let typed: T::Input = parse_input(input)?;
@@ -144,7 +159,7 @@ mod tests {
     use serde::Deserialize;
     use serde_json::json;
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     struct EchoInput {
         text: String,
@@ -219,6 +234,17 @@ mod tests {
         assert!(matches!(err, ToolError::InvalidInput(_)), "{err}");
         assert!(tool.validate_input(&json!({"text": ""})).is_err());
         assert!(tool.validate_input(&json!({"text": "x"})).is_ok());
+    }
+
+    #[test]
+    fn typed_tool_schema_matches_its_validation_shape() {
+        let tool: Box<dyn Tool> = Box::new(Echo);
+        let schema = tool.input_schema();
+        assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["text"]));
+        assert_eq!(schema["properties"]["text"]["type"], "string");
     }
 
     #[test]

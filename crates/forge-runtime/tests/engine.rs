@@ -14,6 +14,7 @@ use forge_core::{
     TypedTool,
 };
 use forge_runtime::{CancellationToken, EngineConfig, ForgeEngine, ToolRegistry, executor};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -38,7 +39,7 @@ impl Probe {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct SleepInput {
     millis: u64,
 }
@@ -424,7 +425,7 @@ struct FlakyProbe {
     attempts: Arc<AtomicUsize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct FlakyInput {
     fail_times: usize,
 }
@@ -873,7 +874,7 @@ struct OrderProbe {
     events: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct OrderInput {
     id: String,
     millis: u64,
@@ -982,7 +983,7 @@ async fn failed_dependency_skips_transitive_dependents_and_continues_independent
     assert!(ok.success);
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct SumInput {
     a: i64,
     b: i64,
@@ -1242,6 +1243,246 @@ async fn deterministic_result_ordering_matches_task_operations() {
         .map(|r| r.operation_id.as_str())
         .collect();
     assert_eq!(ids, vec!["z-last-by-name", "a-fail", "b-skipped", "c-ok"]);
+}
+
+#[tokio::test]
+async fn progress_events_emit_start_finish_in_order() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1})).with_id("a"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Sequential);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = engine.run_with_events(&mut task, tx).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(!events.is_empty());
+    // first is task_started, last is task_finished
+    match &events[0] {
+        forge_runtime::ProgressEvent::TaskStarted {
+            operation_count, ..
+        } => assert_eq!(*operation_count, 2),
+        other => panic!("expected task_started, got {other:?}"),
+    }
+    match events.last().unwrap() {
+        forge_runtime::ProgressEvent::TaskFinished {
+            status,
+            succeeded,
+            failed,
+            ..
+        } => {
+            assert_eq!(*status, TaskStatus::Completed);
+            assert_eq!(*succeeded, 2);
+            assert_eq!(*failed, 0);
+        }
+        other => panic!("expected task_finished, got {other:?}"),
+    }
+    // each op has started and finished
+    let started: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            forge_runtime::ProgressEvent::OperationStarted { operation_id, .. } => {
+                Some(operation_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let finished: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            forge_runtime::ProgressEvent::OperationFinished { operation_id, .. } => {
+                Some(operation_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(finished, vec!["a".to_string(), "b".to_string()]);
+}
+
+#[tokio::test]
+async fn progress_events_report_skipped_operations() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("fail", Value::Null).with_id("a"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+        ],
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = engine.run_with_events(&mut task, tx).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    let skipped = events.iter().find(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, skipped, .. } if operation_id=="b" && *skipped));
+    assert!(
+        skipped.is_some(),
+        "expected skipped event for b: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn closed_event_receiver_does_not_fail_execution() {
+    let (engine, _) = engine(1);
+    let mut task = sleeps(1, 1, ExecutionMode::Sequential);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(rx);
+    let report = engine.run_with_events(&mut task, tx).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn progress_events_are_complete_and_ordered_under_concurrency() {
+    let (engine, _) = engine(3);
+    // Diamond DAG: a -> b, a -> c, (b, c) -> d. Completion order of b/c is
+    // timing-dependent, but every operation must emit exactly one started and
+    // one finished event, and no operation may finish before it starts.
+    let mut task = Task::new(
+        "dag",
+        vec![
+            Operation::new("sleep", json!({"millis": 2})).with_id("a"),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("c")
+                .with_depends_on(["a"]),
+            Operation::new("sleep", json!({"millis": 1}))
+                .with_id("d")
+                .with_depends_on(["b", "c"]),
+        ],
+    )
+    .with_mode(ExecutionMode::Concurrent);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = engine.run_with_events(&mut task, tx).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Completed);
+
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(matches!(
+        events.first(),
+        Some(forge_runtime::ProgressEvent::TaskStarted { .. })
+    ));
+    assert!(matches!(
+        events.last(),
+        Some(forge_runtime::ProgressEvent::TaskFinished { .. })
+    ));
+    for id in ["a", "b", "c", "d"] {
+        let start = events
+            .iter()
+            .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationStarted { operation_id, .. } if operation_id == id));
+        let finish = events
+            .iter()
+            .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, .. } if operation_id == id));
+        assert!(
+            start.is_some() && finish.is_some(),
+            "missing events for {id}"
+        );
+        assert!(start < finish, "{id} finished before it started");
+    }
+    // Dependencies must finish before dependents start.
+    let finish_of = |id: &str| {
+        events
+            .iter()
+            .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, .. } if operation_id == id))
+            .unwrap()
+    };
+    let start_of = |id: &str| {
+        events
+            .iter()
+            .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationStarted { operation_id, .. } if operation_id == id))
+            .unwrap()
+    };
+    assert!(finish_of("a") < start_of("b"));
+    assert!(finish_of("a") < start_of("c"));
+    assert!(finish_of("b") < start_of("d"));
+    assert!(finish_of("c") < start_of("d"));
+}
+
+#[tokio::test]
+async fn progress_events_on_cancel_end_with_cancelled_task() {
+    let (engine, _) = engine(1);
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        token.cancel();
+    });
+    let mut task = sleeps(1, 500, ExecutionMode::Sequential);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = engine
+        .run_with_cancel_and_events(&mut task, &cancel, tx)
+        .await
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Cancelled);
+
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(matches!(
+        events.first(),
+        Some(forge_runtime::ProgressEvent::TaskStarted { .. })
+    ));
+    assert!(matches!(
+        events.last(),
+        Some(forge_runtime::ProgressEvent::TaskFinished { status, .. })
+            if *status == TaskStatus::Cancelled
+    ));
+    // The running operation must still get a finish event.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { .. }))
+    );
+}
+
+#[tokio::test]
+async fn progress_events_never_contain_raw_error_text() {
+    let (engine, _) = engine(1);
+    let mut task = Task::new(
+        "t",
+        vec![Operation::new("fail", json!({"token": "SUPER_SECRET"})).with_id("bad")],
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    engine.run_with_events(&mut task, tx).await.unwrap();
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    let text = format!("{events:?}");
+    assert!(!text.contains("SUPER_SECRET"), "{text}");
+    let finish = events
+        .iter()
+        .find(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { .. }))
+        .unwrap();
+    match finish {
+        forge_runtime::ProgressEvent::OperationFinished {
+            success,
+            error_kind,
+            ..
+        } => {
+            assert!(!success);
+            assert_eq!(error_kind.as_deref(), Some("invalid_input"));
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[tokio::test]

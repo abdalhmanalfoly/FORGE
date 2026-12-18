@@ -37,7 +37,9 @@ through CPU or memory use by an allowed command.
 
 ## Filesystem restrictions
 
-`Workspace::resolve` (used by `list_files` and `read_file`):
+`Workspace` opens the canonical workspace root once as a `cap-std` directory
+capability (`Dir::open_ambient_dir`) and performs read/list/write operations
+through that handle. Path validation still happens before I/O:
 
 1. Relative paths, or absolute paths that start with the (canonical) workspace
    root, are accepted; any other absolute path is rejected.
@@ -50,8 +52,7 @@ through CPU or memory use by an allowed command.
 5. Reads are size-limited (default 1 MiB, max 16 MiB) and must be valid UTF-8;
    listings are capped at 10 000 entries.
 
-`Workspace::resolve_for_write` (used by `write_file`) applies the same workspace
-confinement rules for write targets:
+`resolve_for_write` applies the same confinement rules for write targets:
 - rejects traversal/absolute-outside paths and symlink components in existing ancestors
 - requires parent directory to exist (no implicit directory creation)
 - rejects symlink target/final component
@@ -59,18 +60,28 @@ confinement rules for write targets:
   when the task explicitly sets `overwrite: true`
 - writes UTF-8 text content only (tool input schema)
 
+The cap-std handle is a defense-in-depth hardening step: even if validation and
+open are separated, path resolution during the syscall is relative to the opened
+workspace directory capability rather than an ambient host path.
+
 Covered by tests: `../` traversal (several shapes), absolute paths outside,
 symlinks to files and directories outside and inside, missing files, wrong kinds,
-write create/overwrite/deny cases, and permission gating.
+write create/overwrite/deny cases, permission gating, and a capability-level
+symlink rejection test.
 
 **Known limits**
 
-* **TOCTOU:** the path is validated, then opened. A local attacker who can
-  replace a path component with a symlink *between* those steps could escape.
-  A robust fix uses `openat`/`O_NOFOLLOW` (or a capability-based crate), which
-  needs platform-specific or `unsafe` code that this project avoids.
+* **TOCTOU is reduced, not eliminated.** Validation and open are not one atomic
+  kernel operation. A local attacker who can swap path components between checks
+  and use may still win a race. The cap-std directory handle prevents escape
+  outside that opened root during handle-relative resolution, but it does not by
+  itself prove absence of every same-root race/symlink condition.
+* **Symlinked final files inside the workspace** are rejected by policy; the
+  runtime does not follow them.
 * Hard links, bind mounts and special files are not specially handled.
 * Case-insensitive or Unicode-normalising filesystems are not considered.
+* Filesystem reads/writes are performed in blocking worker threads (`spawn_blocking`)
+  to avoid stalling the async executor; this is an execution detail, not a sandbox.
 
 ## Shell execution limitations
 
@@ -86,8 +97,10 @@ What is enforced:
 * Environment **cleared**, then only `PATH, HOME, LANG, LC_ALL, TMPDIR,
   CARGO_HOME, RUSTUP_HOME, RUSTUP_TOOLCHAIN` are passed through.
 * stdin is closed. stdout/stderr are captured and capped (256 KiB each).
-* Timeout (default 30 s): the child gets SIGKILL and is reaped. Dropping the
-  operation (task timeout, Ctrl-C) also kills it (`kill_on_drop`).
+* Timeout/cancellation: the child is killed and reaped (`kill_on_drop` + explicit
+  kill on timeout). On Unix the child is started in its own process group
+  (`process_group(0)`) and the runtime also sends `SIGKILL` to that process group
+  so descendants are cleaned up in the normal timeout/cancel paths.
 
 **An allowlist alone is not a complete security sandbox.** In particular:
 
@@ -98,9 +111,11 @@ What is enforced:
   because path restrictions apply to the filesystem *tools*, not to child processes.
 * Arguments are not inspected. `cargo test` + `--manifest-path /elsewhere` is
   allowed because only the prefix is matched.
-* Only the direct child is killed on timeout; **grandchildren are not**
-  (no process-group or cgroup handling). A grandchild that keeps a pipe open can
-  also make the call run until the timeout.
+* **Windows limitation:** process-group descendant cleanup is not implemented on
+  Windows in v1.3; the runtime keeps the previous direct-child kill behavior.
+  Do not claim descendant cleanup there.
+* On Unix, descendants that deliberately escape the process group / session or
+  survive SIGKILL via kernel mechanisms are outside this guarantee.
 * No CPU, memory, file-descriptor or process-count limits; no network isolation;
   `PATH` is trusted (a writable directory early in `PATH` can shadow a program).
 

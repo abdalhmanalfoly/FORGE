@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use forge_core::{ExecutionMode, Operation, Permission, PermissionSet, Task, ToolError, TypedTool};
 use forge_runtime::{EngineConfig, ForgeEngine, ToolRegistry};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,7 +29,7 @@ const SLEEP_OPS: usize = 16;
 const SLEEP_MS: u64 = 20;
 const NOOP_OPS: usize = 1_000;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct SleepInput {
     millis: u64,
 }
