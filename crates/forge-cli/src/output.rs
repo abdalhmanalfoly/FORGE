@@ -16,8 +16,8 @@
 use std::fmt::Write as _;
 
 use forge_core::{ExecutionReport, ForgeError, Permission, Task, TaskStatus};
-use forge_runtime::ForgeEngine;
-use serde_json::{Value, json};
+use forge_runtime::{ForgeEngine, HistoryRecord, ProgressEvent};
+use serde_json::{Map, Value, json};
 
 const PREVIEW_CHARS: usize = 100;
 
@@ -122,6 +122,50 @@ pub fn tools_json(engine: &ForgeEngine) -> Value {
     })
 }
 
+/// JSON Schema output for all registered tools, or one named tool.
+///
+/// The schema comes from the same typed `Input` that `serde` uses during
+/// validation, so required/optional fields and `deny_unknown_fields` stay in
+/// sync with runtime behaviour. The boolean is `false` only for an unknown
+/// `--tool` name.
+pub fn schema_json(engine: &ForgeEngine, tool: Option<&str>) -> (Value, bool) {
+    if let Some(name) = tool {
+        return match engine.registry().get(name) {
+            Some(tool) => (
+                json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "tool": name,
+                    "schema": tool.input_schema(),
+                }),
+                true,
+            ),
+            None => {
+                let available: Vec<&str> =
+                    engine.registry().iter().map(|tool| tool.name()).collect();
+                (
+                    json!({
+                        "error": format!("unknown tool '{name}'"),
+                        "available_tools": available,
+                    }),
+                    false,
+                )
+            }
+        };
+    }
+
+    let mut tools = Map::new();
+    for tool in engine.registry().iter() {
+        tools.insert(tool.name().to_owned(), tool.input_schema());
+    }
+    (
+        json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "tools": tools,
+        }),
+        true,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // forge run
 // ---------------------------------------------------------------------------
@@ -211,6 +255,58 @@ pub fn rejection_json(task: &Task, issues: &[ForgeError]) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// live progress (stderr only)
+// ---------------------------------------------------------------------------
+
+/// Renders one progress event as a single, concise stderr line.
+///
+/// Only IDs, tool names, statuses, durations and redacted error categories are
+/// included: tool inputs and outputs are never printed here.
+pub fn render_progress(event: &ProgressEvent) -> String {
+    match event {
+        ProgressEvent::TaskStarted {
+            task_id,
+            mode,
+            operation_count,
+            ..
+        } => format!("[{task_id}] started {operation_count} operation(s) in {mode} mode"),
+        ProgressEvent::OperationStarted {
+            operation_id, tool, ..
+        } => format!("  [{operation_id}] {tool}: started"),
+        ProgressEvent::OperationFinished {
+            operation_id,
+            tool,
+            success,
+            duration_ms,
+            error_kind,
+            skipped,
+            ..
+        } => {
+            let state = if *skipped {
+                format!(
+                    "skipped ({})",
+                    error_kind.as_deref().unwrap_or("dependency")
+                )
+            } else if *success {
+                "ok".to_owned()
+            } else {
+                format!("failed ({})", error_kind.as_deref().unwrap_or("tool_error"))
+            };
+            format!("  [{operation_id}] {tool}: {state} in {duration_ms} ms")
+        }
+        ProgressEvent::TaskFinished {
+            status,
+            total_duration_ms,
+            succeeded,
+            failed,
+            ..
+        } => format!(
+            "task {status}: {succeeded} succeeded, {failed} failed in {total_duration_ms} ms"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // forge inspect
 // ---------------------------------------------------------------------------
 
@@ -293,6 +389,98 @@ pub fn inspection_json(engine: &ForgeEngine, task: &Task, issues: &[ForgeError])
             "operations": operations,
         },
         "issues": issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// forge history / forge replay
+// ---------------------------------------------------------------------------
+
+/// Renders a history listing. Only metadata is shown; inputs/outputs are not
+/// stored in history and therefore cannot be printed here.
+pub fn render_history(records: &[HistoryRecord], malformed_lines: usize) -> String {
+    let mut out = String::new();
+    if records.is_empty() {
+        let _ = writeln!(out, "No execution history yet.");
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<36}  {:<12}  {:<10}  NAME",
+            "ID", "STATUS", "DATE (unix)"
+        );
+        for record in records {
+            let id = record.id.to_string();
+            let _ = writeln!(
+                out,
+                "{id:<36}  {:<12}  {:<10}  {}",
+                record.status.as_str(),
+                record.timestamp_unix_secs,
+                record.task.name
+            );
+        }
+    }
+    if malformed_lines > 0 {
+        let _ = writeln!(out, "Skipped {malformed_lines} malformed history line(s).");
+    }
+    let _ = write!(
+        out,
+        "\nHistory is metadata only; use 'forge replay <id>' to inspect one record."
+    );
+    out.trim_end().to_owned()
+}
+
+pub fn history_json(records: &[HistoryRecord], malformed_lines: usize) -> Value {
+    json!({
+        "records": records,
+        "malformed_lines": malformed_lines,
+    })
+}
+
+/// Replay is display-only by design: task inputs are intentionally not
+/// persisted, so there is nothing sensitive to re-run or reveal here.
+pub fn render_replay(record: &HistoryRecord) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Record      {}", record.id);
+    let _ = writeln!(out, "Task        {} ({})", record.task.name, record.task.id);
+    let _ = writeln!(out, "Status      {}", record.status);
+    let _ = writeln!(out, "Mode        {}", record.mode);
+    let _ = writeln!(out, "Duration    {} ms", record.total_duration_ms);
+    let _ = writeln!(
+        out,
+        "Granted     {}",
+        permissions_label(&record.granted_permissions)
+    );
+    let _ = writeln!(out, "\nOperations ({})", record.operations.len());
+    for op in &record.operations {
+        let state = if op.skipped {
+            "skipped".to_owned()
+        } else if op.success {
+            "ok".to_owned()
+        } else {
+            format!(
+                "failed ({})",
+                op.error_kind.as_deref().unwrap_or("tool_error")
+            )
+        };
+        let _ = writeln!(
+            out,
+            "  {:<20} {:<14} {state} in {} ms ({} attempt(s))",
+            op.id, op.tool, op.duration_ms, op.attempts
+        );
+    }
+    let _ = write!(
+        out,
+        "\nDisplay only: re-execution is not supported because task inputs are intentionally not persisted."
+    );
+    out.trim_end().to_owned()
+}
+
+pub fn replay_json(record: &HistoryRecord) -> Value {
+    json!({
+        "found": true,
+        "record": record,
+        "reexecution_supported": false,
+        "reason": "task inputs are intentionally not persisted in history",
     })
 }
 

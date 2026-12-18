@@ -35,7 +35,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
+use crate::events::{self, ProgressEvent};
 use crate::executor::{ExecuteRequest, execute_one};
 use crate::refs::resolve_input;
 use crate::registry::ToolRegistry;
@@ -368,6 +370,18 @@ impl ForgeEngine {
         self.run_with_cancel(task, &CancellationToken::new()).await
     }
 
+    /// Runs `task` and emits structured progress events to `events`.
+    ///
+    /// A closed/disconnected receiver never fails the task.
+    pub async fn run_with_events(
+        &self,
+        task: &mut Task,
+        events: tokio::sync::mpsc::UnboundedSender<ProgressEvent>,
+    ) -> Result<ExecutionReport, ForgeError> {
+        self.run_with_cancel_and_events(task, &CancellationToken::new(), events)
+            .await
+    }
+
     /// Like [`run`](Self::run), but stops early when `cancel` is triggered
     /// (the task then ends as `Cancelled`).
     ///
@@ -377,6 +391,32 @@ impl ForgeEngine {
         &self,
         task: &mut Task,
         cancel: &CancellationToken,
+    ) -> Result<ExecutionReport, ForgeError> {
+        self.run_impl(task, cancel, None).await
+    }
+
+    /// Runs `task` with both cancellation and progress observation.
+    ///
+    /// This is the combined form used by the CLI, which needs Ctrl-C
+    /// cancellation and live progress at the same time. Closing the event
+    /// receiver never fails the task.
+    ///
+    /// # Errors
+    /// See [`run`](Self::run).
+    pub async fn run_with_cancel_and_events(
+        &self,
+        task: &mut Task,
+        cancel: &CancellationToken,
+        events: tokio::sync::mpsc::UnboundedSender<ProgressEvent>,
+    ) -> Result<ExecutionReport, ForgeError> {
+        self.run_impl(task, cancel, Some(events)).await
+    }
+
+    async fn run_impl(
+        &self,
+        task: &mut Task,
+        cancel: &CancellationToken,
+        events: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     ) -> Result<ExecutionReport, ForgeError> {
         if task.status != TaskStatus::Pending {
             return Err(ForgeError::InvalidTransition {
@@ -405,7 +445,19 @@ impl ForgeEngine {
             "task started"
         );
 
-        let outcome = self.run_dag(task, deadline, cancel, concurrency).await;
+        events::emit(
+            &events,
+            ProgressEvent::TaskStarted {
+                task_id: task.id,
+                task_name: task.name.clone(),
+                mode: task.mode,
+                operation_count: task.operations.len(),
+            },
+        );
+
+        let outcome = self
+            .run_dag(task, deadline, cancel, concurrency, events.clone())
+            .await;
 
         let (status, error) = match outcome.termination {
             Termination::Cancelled => {
@@ -427,14 +479,18 @@ impl ForgeEngine {
 
         let total = started.elapsed();
         debug!(task_id = %task.id, %status, ?total, "task finished");
-        Ok(ExecutionReport::new(
-            task,
-            status,
-            concurrency,
-            total,
-            outcome.results,
-            error,
-        ))
+        let report = ExecutionReport::new(task, status, concurrency, total, outcome.results, error);
+        events::emit(
+            &events,
+            ProgressEvent::TaskFinished {
+                task_id: task.id,
+                status,
+                total_duration_ms: report.total_duration_ms as u64,
+                succeeded: report.summary.succeeded,
+                failed: report.summary.failed,
+            },
+        );
+        Ok(report)
     }
 
     async fn run_dag(
@@ -443,6 +499,7 @@ impl ForgeEngine {
         deadline: Instant,
         cancel: &CancellationToken,
         concurrency: usize,
+        events: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     ) -> crate::scheduler::BatchOutcome {
         // Effective dependencies. Sequential mode adds an implicit chain while honoring explicit deps.
         let mut deps: Vec<Vec<String>> = task
@@ -510,20 +567,25 @@ impl ForgeEngine {
                 let tool = match self.registry.get(&op.tool) {
                     Some(t) => Arc::clone(t),
                     None => {
-                        results[idx] = Some(ToolResult::failure(
+                        let r = ToolResult::failure(
                             op.id.clone(),
                             op.tool.clone(),
                             Duration::ZERO,
                             format!("unknown tool '{}'", op.tool),
-                        ));
+                        );
+                        emit_finished(&events, task.id, &r, false);
+                        results[idx] = Some(r);
                         propagate_skip(
                             idx,
                             &dependents,
                             &task.operations,
-                            &mut results,
-                            &mut blocked_reason,
-                            &mut indegree,
-                            &mut ready,
+                            &mut SkipState {
+                                results: &mut results,
+                                blocked_reason: &mut blocked_reason,
+                                indegree: &mut indegree,
+                            },
+                            &events,
+                            task.id,
                         );
                         continue;
                     }
@@ -532,40 +594,50 @@ impl ForgeEngine {
                 let resolved_input = match resolve_input(&op.id, &op.input, &outputs, &known_ops) {
                     Ok(v) => v,
                     Err(e) => {
-                        results[idx] = Some(ToolResult::failure(
+                        let r = ToolResult::failure(
                             op.id.clone(),
                             op.tool.clone(),
                             Duration::ZERO,
                             e.to_string(),
-                        ));
+                        );
+                        emit_finished(&events, task.id, &r, false);
+                        results[idx] = Some(r);
                         propagate_skip(
                             idx,
                             &dependents,
                             &task.operations,
-                            &mut results,
-                            &mut blocked_reason,
-                            &mut indegree,
-                            &mut ready,
+                            &mut SkipState {
+                                results: &mut results,
+                                blocked_reason: &mut blocked_reason,
+                                indegree: &mut indegree,
+                            },
+                            &events,
+                            task.id,
                         );
                         continue;
                     }
                 };
                 // Re-validate resolved input before execution (dependency outputs are untrusted).
                 if let Err(e) = tool.validate_input(&resolved_input) {
-                    results[idx] = Some(ToolResult::failure(
+                    let r = ToolResult::failure(
                         op.id.clone(),
                         tool.name().to_owned(),
                         Duration::ZERO,
                         format!("invalid input after reference resolution: {e}"),
-                    ));
+                    );
+                    emit_finished(&events, task.id, &r, false);
+                    results[idx] = Some(r);
                     propagate_skip(
                         idx,
                         &dependents,
                         &task.operations,
-                        &mut results,
-                        &mut blocked_reason,
-                        &mut indegree,
-                        &mut ready,
+                        &mut SkipState {
+                            results: &mut results,
+                            blocked_reason: &mut blocked_reason,
+                            indegree: &mut indegree,
+                        },
+                        &events,
+                        task.id,
                     );
                     continue;
                 }
@@ -575,6 +647,14 @@ impl ForgeEngine {
                 let op_id = op.id.clone();
                 let timeout_ms = op.timeout_ms;
                 let retry = op.retry;
+                events::emit(
+                    &events,
+                    ProgressEvent::OperationStarted {
+                        task_id: task.id,
+                        operation_id: op.id.clone(),
+                        tool: op.tool.clone(),
+                    },
+                );
                 let handle = running.spawn(async move {
                     let result = execute_one(ExecuteRequest {
                         operation_id: &op_id,
@@ -607,12 +687,16 @@ impl ForgeEngine {
                             }
                         });
                         let op = &task.operations[i];
-                        *slot = Some(ToolResult::failure(
+                        let r = ToolResult::failure(
                             op.id.clone(),
                             op.tool.clone(),
                             Duration::ZERO,
                             reason,
-                        ));
+                        );
+                        // These operations were never scheduled; report them as
+                        // skipped so observers see one finish per operation.
+                        emit_finished(&events, task.id, &r, true);
+                        *slot = Some(r);
                     }
                 }
                 break;
@@ -627,6 +711,7 @@ impl ForgeEngine {
                         Some(Ok((_task_id, (idx, result)))) => {
                             let success = result.success;
                             if success { outputs.insert(task.operations[idx].id.clone(), result.output.clone()); }
+                            emit_finished(&events, task.id, &result, false);
                             results[idx] = Some(result);
                             if success {
                                 for &dep_idx in &dependents[idx] {
@@ -637,7 +722,18 @@ impl ForgeEngine {
                                     }
                                 }
                             } else {
-                                propagate_skip(idx, &dependents, &task.operations, &mut results, &mut blocked_reason, &mut indegree, &mut ready);
+                                propagate_skip(
+                                    idx,
+                                    &dependents,
+                                    &task.operations,
+                                    &mut SkipState {
+                                        results: &mut results,
+                                        blocked_reason: &mut blocked_reason,
+                                        indegree: &mut indegree,
+                                    },
+                                    &events,
+                                    task.id,
+                                );
                             }
                         }
                         Some(Err(join_error)) => {
@@ -645,8 +741,21 @@ impl ForgeEngine {
                             if let Some(&idx) = index_by_task.get(&id) {
                                 let op = &task.operations[idx];
                                 let msg = if join_error.is_panic() { "tool panicked while executing" } else { "tool task was aborted" };
-                                results[idx] = Some(ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, msg));
-                                propagate_skip(idx, &dependents, &task.operations, &mut results, &mut blocked_reason, &mut indegree, &mut ready);
+                                let r = ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, msg);
+                                emit_finished(&events, task.id, &r, false);
+                                results[idx] = Some(r);
+                                propagate_skip(
+                                    idx,
+                                    &dependents,
+                                    &task.operations,
+                                    &mut SkipState {
+                                        results: &mut results,
+                                        blocked_reason: &mut blocked_reason,
+                                        indegree: &mut indegree,
+                                    },
+                                    &events,
+                                    task.id,
+                                );
                             } else {
                                 warn!(error = %join_error, "task join error for unknown operation");
                             }
@@ -659,43 +768,64 @@ impl ForgeEngine {
 
         if termination != Termination::Completed {
             running.abort_all();
-            while let Some(joined) = running.join_next().await {
-                if let Ok((idx, result)) = joined {
-                    if results[idx].is_none() {
-                        results[idx] = Some(result);
+            while let Some(joined) = running.join_next_with_id().await {
+                match joined {
+                    Ok((_id, (idx, result))) => {
+                        if results[idx].is_none() {
+                            emit_finished(&events, task.id, &result, false);
+                            results[idx] = Some(result);
+                        }
+                    }
+                    Err(join_error) => {
+                        let jid = join_error.id();
+                        if let Some(&idx) = index_by_task.get(&jid) {
+                            if results[idx].is_none() {
+                                let op = &task.operations[idx];
+                                let msg = if join_error.is_panic() {
+                                    "tool panicked while executing"
+                                } else {
+                                    match termination {
+                                        Termination::Cancelled => {
+                                            "not completed: the task was cancelled"
+                                        }
+                                        Termination::TimedOut => {
+                                            "not completed: the task timed out"
+                                        }
+                                        _ => "tool task was aborted",
+                                    }
+                                };
+                                let r = ToolResult::failure(
+                                    op.id.clone(),
+                                    op.tool.clone(),
+                                    Duration::ZERO,
+                                    msg,
+                                );
+                                emit_finished(&events, task.id, &r, false);
+                                results[idx] = Some(r);
+                            }
+                        }
                     }
                 }
             }
-            let reason = match termination {
-                Termination::Cancelled => "not completed: the task was cancelled",
-                Termination::TimedOut => "not completed: the task timed out",
-                _ => "not executed",
-            };
-            for (i, slot) in results.iter_mut().enumerate() {
-                if slot.is_none() {
-                    let op = &task.operations[i];
-                    *slot = Some(ToolResult::failure(
-                        op.id.clone(),
-                        op.tool.clone(),
-                        Duration::ZERO,
-                        reason,
-                    ));
-                }
-            }
-        } else {
-            for (i, slot) in results.iter_mut().enumerate() {
-                if slot.is_none() {
-                    let op = &task.operations[i];
-                    let reason = blocked_reason[i].clone().unwrap_or_else(|| {
-                        "not executed: dependency chain did not complete".to_string()
+        }
+
+        // Fill any unfinished operations.
+        for (i, slot) in results.iter_mut().enumerate() {
+            if slot.is_none() {
+                let reason = blocked_reason[i]
+                    .clone()
+                    .unwrap_or_else(|| match termination {
+                        Termination::Cancelled => {
+                            "not completed: the task was cancelled".to_string()
+                        }
+                        Termination::TimedOut => "not completed: the task timed out".to_string(),
+                        _ => "not executed: dependency chain did not complete".to_string(),
                     });
-                    *slot = Some(ToolResult::failure(
-                        op.id.clone(),
-                        op.tool.clone(),
-                        Duration::ZERO,
-                        reason,
-                    ));
-                }
+                let op = &task.operations[i];
+                let skipped = reason.contains("skipped");
+                let r = ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, reason);
+                emit_finished(&events, task.id, &r, skipped);
+                *slot = Some(r);
             }
         }
 
@@ -709,7 +839,7 @@ impl ForgeEngine {
                         op.id.clone(),
                         op.tool.clone(),
                         Duration::ZERO,
-                        "not executed",
+                        "not executed".to_string(),
                     )
                 })
             })
@@ -732,14 +862,45 @@ impl std::fmt::Debug for ForgeEngine {
     }
 }
 
+fn emit_finished(
+    events: &Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    task_id: Uuid,
+    result: &ToolResult,
+    skipped: bool,
+) {
+    events::emit(
+        events,
+        ProgressEvent::OperationFinished {
+            task_id,
+            operation_id: result.operation_id.clone(),
+            tool: result.tool.clone(),
+            success: result.success,
+            duration_ms: result.duration_ms as u64,
+            attempts: result.attempts,
+            error_kind: result
+                .error
+                .as_deref()
+                .map(events::redact_error)
+                .map(str::to_owned),
+            skipped,
+        },
+    );
+}
+
+/// The mutable scheduler state touched when a failure blocks dependents.
+struct SkipState<'a> {
+    results: &'a mut [Option<ToolResult>],
+    blocked_reason: &'a mut [Option<String>],
+    indegree: &'a mut [usize],
+}
+
 fn propagate_skip(
     failed_idx: usize,
     dependents: &[Vec<usize>],
     ops: &[forge_core::Operation],
-    results: &mut [Option<ToolResult>],
-    blocked_reason: &mut [Option<String>],
-    indegree: &mut [usize],
-    ready: &mut VecDeque<usize>,
+    state: &mut SkipState<'_>,
+    events: &Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    task_id: Uuid,
 ) {
     let failed_id = ops[failed_idx].id.clone();
     // BFS over transitive dependents
@@ -748,7 +909,7 @@ fn propagate_skip(
         queue.push_back(d);
     }
     while let Some(idx) = queue.pop_front() {
-        if results[idx].is_some() {
+        if state.results[idx].is_some() {
             continue;
         }
         // Keep legacy-compatible wording ("earlier operation failed") while also naming dependency.
@@ -756,20 +917,22 @@ fn propagate_skip(
             "skipped: an earlier operation failed (dependency '{}' did not succeed)",
             failed_id
         );
-        if blocked_reason[idx].is_none() {
-            blocked_reason[idx] = Some(reason.clone());
+        if state.blocked_reason[idx].is_none() {
+            state.blocked_reason[idx] = Some(reason.clone());
         }
         let op = &ops[idx];
-        results[idx] = Some(ToolResult::failure(
+        let r = ToolResult::failure(
             op.id.clone(),
             op.tool.clone(),
             Duration::ZERO,
-            blocked_reason[idx].clone().unwrap(),
-        ));
+            state.blocked_reason[idx].clone().unwrap(),
+        );
+        emit_finished(events, task_id, &r, true);
+        state.results[idx] = Some(r);
         for &child in &dependents[idx] {
-            if results[child].is_none() {
-                if blocked_reason[child].is_none() {
-                    blocked_reason[child] = Some(format!(
+            if state.results[child].is_none() {
+                if state.blocked_reason[child].is_none() {
+                    state.blocked_reason[child] = Some(format!(
                         "skipped: an earlier operation failed (dependency '{}' did not succeed)",
                         failed_id
                     ));
@@ -777,7 +940,6 @@ fn propagate_skip(
                 queue.push_back(child);
             }
         }
-        indegree[idx] = 0;
-        let _ = ready;
+        state.indegree[idx] = 0;
     }
 }

@@ -1,7 +1,7 @@
 # FORGE MINI Roadmap (V1.1 -> V1.3)
 
-Status date: 2026-12-16  
-Baseline: V1.0 code audited on `main` (`ea32303`), but tests/fmt/clippy **not executed** in this environment because Rust toolchain (`cargo`/`rustc`) is unavailable.
+Status date: 2026-12-18  
+Baseline: V1.0 was audited on `main` (`ea32303`). A Rust toolchain is available in this environment (`C:\Users\A1\.cargo\bin`), so fmt/clippy/tests are runnable and are required as release evidence.
 
 ## Release strategy
 
@@ -80,10 +80,4 @@ Baseline: V1.0 code audited on `main` (`ea32303`), but tests/fmt/clippy **not ex
 
 ## Known blocker (current)
 
-Implementation cannot be verified in this environment until a Rust toolchain is available. This blocks:
-- baseline test confirmation (README claims 99 passed)
-- fmt/clippy checks
-- release acceptance gates
-- PR-ready evidence
-
-Planning and task breakdown are completed; implementation should start only after toolchain availability is resolved (or in a toolchain-enabled environment).
+No toolchain blocker in this environment (cargo/rustc/rustfmt available under `C:\Users\A1\.cargo\bin`). V1.3 implementation is in progress on `feature/forge-v1.3`; release completion still requires full gate evidence, docs/release-note updates, PR creation, and self-review (no merge).

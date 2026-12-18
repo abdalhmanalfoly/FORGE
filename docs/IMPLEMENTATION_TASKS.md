@@ -1,8 +1,8 @@
 # FORGE MINI Implementation Tasks (V1.1-V1.3)
 
-Status date: 2026-12-16  
+Status date: 2026-12-18  
 Planning basis: `docs/DEVELOPMENT_AUDIT.md` (Phase Zero audit)  
-Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc` missing), so baseline and future verification commands are blocked here.
+Verification environment: Rust toolchain available at `C:\Users\A1\.cargo\bin`; gate commands are executed and recorded per release.
 
 ## Status legend
 - `Pending` = not started
@@ -302,7 +302,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Add progress event types and `run_with_events` API  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-013  
 **Files affected:** `crates/forge-runtime/src/engine.rs`, `crates/forge-runtime/src/lib.rs` (or `events.rs`), `crates/forge-runtime/src/scheduler.rs`  
 **Objective:** Emit structured execution progress events without breaking existing API.  
@@ -323,7 +323,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** CLI progress rendering from event stream  
 **Release:** 1.3  
 **Priority:** P1  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-014  
 **Files affected:** `crates/forge-cli/src/commands.rs`, `crates/forge-cli/src/output.rs`, `crates/forge-cli/tests/cli.rs`  
 **Objective:** Show live progress in CLI while preserving final report output.  
@@ -343,7 +343,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Execution history persistence (`.forge/history.jsonl`)  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-014  
 **Files affected:** `crates/forge-runtime/src/*` (history module), `crates/forge-cli/src/commands.rs`, `docs/SECURITY.md`  
 **Objective:** Persist safe execution audit records.  
@@ -364,7 +364,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Add `forge history` and `forge replay <id>` commands  
 **Release:** 1.3  
 **Priority:** P1  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-016  
 **Files affected:** `crates/forge-cli/src/commands.rs`, `crates/forge-cli/src/output.rs`, `crates/forge-cli/tests/cli.rs`, docs  
 **Objective:** Expose history and safe replay UX.  
@@ -384,7 +384,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Shell process-group isolation and descendant cleanup  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed (Unix implementation; Windows direct-child limitation documented)  
 **Dependencies:** FORGE-013  
 **Files affected:** `crates/forge-tools/src/shell.rs`, `Cargo.toml`/crate deps (if needed), docs/security notes  
 **Objective:** Ensure timed-out/cancelled shell commands kill descendant processes safely.  
@@ -405,7 +405,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** Workspace hardening with cap-std (TOCTOU mitigation path)  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** Completed (defense-in-depth; residual TOCTOU limits documented)  
 **Dependencies:** FORGE-002, FORGE-013  
 **Files affected:** `crates/forge-tools/src/filesystem.rs`, `crates/forge-tools/Cargo.toml`, `docs/SECURITY.md`, `docs/ARCHITECTURE.md`  
 **Objective:** Reduce path/symlink race risk using capability-based filesystem APIs.  
@@ -426,7 +426,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** JSON Schema generation and `forge inspect --schema`  
 **Release:** 1.3  
 **Priority:** P1  
-**Status:** Pending  
+**Status:** Completed  
 **Dependencies:** FORGE-012  
 **Files affected:** `crates/forge-core/src/tool.rs`, tool input types, `crates/forge-cli/src/commands.rs`, `crates/forge-cli/src/output.rs`, CLI tests, docs  
 **Objective:** Expose machine-readable schemas for tool inputs.  
@@ -447,7 +447,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** V1.3 verification, docs, and release gate  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** In Progress  
 **Dependencies:** FORGE-015, FORGE-017, FORGE-018, FORGE-019, FORGE-020  
 **Files affected:** `docs/releases/V1.3.md`, `docs/RELEASE_STATUS.md`, `README.md`, `docs/SECURITY.md`  
 **Objective:** Finalize V1.3 with evidence and honest limitations.  
@@ -505,7 +505,7 @@ Current blocker: Rust toolchain unavailable in this environment (`cargo`/`rustc`
 **Title:** V1.3 PR + self-review workflow execution  
 **Release:** 1.3  
 **Priority:** P0  
-**Status:** Pending  
+**Status:** In Progress  
 **Dependencies:** FORGE-021, FORGE-023 (owner merge confirmation required before starting release work)  
 **Files affected:** GitHub branch/PR metadata, docs/status/release files  
 **Objective:** Deliver V1.3 as reviewed PR (not merged).  

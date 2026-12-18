@@ -9,9 +9,14 @@
 //! 2. resolves `.` and `..` **lexically** and rejects any path that would climb
 //!    above the root;
 //! 3. walks the remaining components from the root and rejects the path if any
-//!    component is a **symbolic link** (symlinks are never followed).
+//!    component is a **symbolic link** (symlinks are never followed);
 //!
-//! See `docs/SECURITY.md` for the limits of this approach (notably TOCTOU races).
+//! the actual read/list/write is then performed relative to a `cap-std`
+//! directory handle opened once at the workspace root, so path resolution
+//! during the syscall cannot escape that directory even if a component is
+//! replaced between validation and use. See `docs/SECURITY.md` for the
+//! remaining limits (for example symlinks to files *inside* the root and
+//! hard links).
 //!
 //! ## Rust notes
 //!
@@ -31,14 +36,16 @@
 //!   cannot consume unbounded memory.
 
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
+use cap_std::time::SystemClock;
 use forge_core::{Permission, ToolError, TypedTool};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 
 /// Maximum number of directory entries `list_files` will return.
 pub const MAX_LIST_ENTRIES: usize = 10_000;
@@ -48,9 +55,21 @@ pub const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
 pub const HARD_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The directory tree tools are allowed to touch.
-#[derive(Debug, Clone)]
+///
+/// `root` is kept for stable, display-friendly relative paths. `cap_dir` is a
+/// capability handle to the same directory; all actual I/O is relative to it.
+#[derive(Clone)]
 pub struct Workspace {
     root: Arc<Path>,
+    cap_dir: Arc<Dir>,
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A path that passed the workspace checks.
@@ -80,8 +99,15 @@ impl Workspace {
                 expected: "directory",
             });
         }
+        let cap_dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(|e| {
+            ToolError::io(
+                format!("opening workspace capability '{}'", root.display()),
+                e,
+            )
+        })?;
         Ok(Self {
             root: Arc::from(canonical),
+            cap_dir: Arc::new(cap_dir),
         })
     }
 
@@ -267,6 +293,172 @@ impl Workspace {
             .join("/");
         Ok(ResolvedPath { absolute, relative })
     }
+
+    /// Reads at most `limit + 1` bytes through the capability handle. The
+    /// symlink check is repeated here so a component swapped after `resolve`
+    /// cannot be followed as a symlink.
+    pub async fn cap_read_bounded(&self, relative: &str, limit: u64) -> Result<Vec<u8>, ToolError> {
+        let dir = Arc::clone(&self.cap_dir);
+        let path = relative.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            let meta = dir.symlink_metadata(&path).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    ToolError::NotFound(path.clone())
+                } else {
+                    ToolError::io(format!("inspecting '{path}'"), e)
+                }
+            })?;
+            if meta.is_symlink() {
+                return Err(ToolError::SymlinkNotAllowed(path));
+            }
+            if !meta.is_file() {
+                return Err(ToolError::WrongKind {
+                    path,
+                    expected: "file",
+                });
+            }
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true);
+            let file = dir
+                .open_with(&path, &options)
+                .map_err(|e| ToolError::io(format!("opening '{path}'"), e))?;
+            let mut bytes = Vec::new();
+            file.take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| ToolError::io(format!("reading '{path}'"), e))?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+                return Err(ToolError::FileTooLarge { path, limit });
+            }
+            Ok(bytes)
+        });
+        worker.await.map_err(join_error)?
+    }
+
+    /// Lists a directory through the capability handle. Each entry's type is
+    /// read with `symlink_metadata` from that same directory handle, so
+    /// symlinks are reported but never followed.
+    pub async fn cap_list(&self, relative: &str) -> Result<(Vec<EntryInfo>, bool), ToolError> {
+        let dir = Arc::clone(&self.cap_dir);
+        let path = relative.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            let meta = dir.symlink_metadata(&path).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    ToolError::NotFound(path.clone())
+                } else {
+                    ToolError::io(format!("inspecting '{path}'"), e)
+                }
+            })?;
+            if !meta.is_dir() {
+                return Err(ToolError::WrongKind {
+                    path,
+                    expected: "directory",
+                });
+            }
+            let listed_dir = dir
+                .open_dir(&path)
+                .map_err(|e| ToolError::io(format!("opening '{path}'"), e))?;
+            let entries = listed_dir
+                .read_dir(".")
+                .map_err(|e| ToolError::io(format!("listing '{path}'"), e))?;
+            let mut listed = Vec::new();
+            let mut truncated = false;
+            for entry in entries {
+                let entry = entry.map_err(|e| ToolError::io(format!("listing '{path}'"), e))?;
+                if listed.len() >= MAX_LIST_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let meta = listed_dir
+                    .symlink_metadata(entry.file_name())
+                    .map_err(|e| ToolError::io(format!("reading metadata in '{path}'"), e))?;
+                let kind = if meta.is_symlink() {
+                    EntryKind::Symlink
+                } else if meta.is_dir() {
+                    EntryKind::Directory
+                } else if meta.is_file() {
+                    EntryKind::File
+                } else {
+                    EntryKind::Other
+                };
+                listed.push(EntryInfo {
+                    name,
+                    kind,
+                    size_bytes: meta.len(),
+                    modified_unix_secs: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemClock::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                });
+            }
+            listed.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok((listed, truncated))
+        });
+        worker.await.map_err(join_error)?
+    }
+
+    /// Writes bytes through the capability handle. Returns `true` when an
+    /// existing regular file was explicitly overwritten.
+    pub async fn cap_write(
+        &self,
+        relative: &str,
+        bytes: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<bool, ToolError> {
+        let dir = Arc::clone(&self.cap_dir);
+        let path = relative.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            let existing = match dir.symlink_metadata(&path) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(ToolError::io(format!("inspecting '{path}'"), e)),
+            };
+            let overwritten = if let Some(meta) = &existing {
+                if meta.is_symlink() {
+                    return Err(ToolError::SymlinkNotAllowed(path));
+                }
+                if !meta.is_file() {
+                    return Err(ToolError::WrongKind {
+                        path,
+                        expected: "file",
+                    });
+                }
+                if !overwrite {
+                    return Err(ToolError::AlreadyExists(path));
+                }
+                true
+            } else {
+                false
+            };
+
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.write(true);
+            if overwritten {
+                options.truncate(true);
+            } else {
+                options.create_new(true);
+            }
+            let mut file = dir.open_with(&path, &options).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    ToolError::AlreadyExists(path.clone())
+                } else if e.kind() == io::ErrorKind::NotFound {
+                    ToolError::NotFound(path.clone())
+                } else {
+                    ToolError::io(format!("writing '{path}'"), e)
+                }
+            })?;
+            file.write_all(&bytes)
+                .and_then(|()| file.flush())
+                .map_err(|e| ToolError::io(format!("writing '{path}'"), e))?;
+            Ok(overwritten)
+        });
+        worker.await.map_err(join_error)?
+    }
+}
+
+fn join_error(error: tokio::task::JoinError) -> ToolError {
+    ToolError::io("filesystem worker", io::Error::other(error))
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +493,7 @@ pub struct EntryInfo {
 }
 
 /// Input for `list_files`: `{"path": "./src"}`. `path` defaults to `"."`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListFilesInput {
     /// Directory to list, relative to the workspace root.
@@ -348,61 +540,7 @@ impl TypedTool for ListFilesTool {
 
     async fn run(&self, input: ListFilesInput) -> Result<ListFilesOutput, ToolError> {
         let resolved = self.workspace.resolve(&input.path).await?;
-        let requested = &input.path;
-
-        let meta = tokio::fs::symlink_metadata(&resolved.absolute)
-            .await
-            .map_err(|e| ToolError::io(format!("inspecting '{requested}'"), e))?;
-        if !meta.is_dir() {
-            return Err(ToolError::WrongKind {
-                path: requested.clone(),
-                expected: "directory",
-            });
-        }
-
-        let mut dir = tokio::fs::read_dir(&resolved.absolute)
-            .await
-            .map_err(|e| ToolError::io(format!("listing '{requested}'"), e))?;
-
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        while let Some(entry) = dir
-            .next_entry()
-            .await
-            .map_err(|e| ToolError::io(format!("listing '{requested}'"), e))?
-        {
-            if entries.len() >= MAX_LIST_ENTRIES {
-                truncated = true;
-                break;
-            }
-            // `DirEntry::metadata` does not traverse symlinks.
-            let meta = entry
-                .metadata()
-                .await
-                .map_err(|e| ToolError::io(format!("reading metadata in '{requested}'"), e))?;
-            let file_type = meta.file_type();
-            let kind = if file_type.is_symlink() {
-                EntryKind::Symlink
-            } else if file_type.is_dir() {
-                EntryKind::Directory
-            } else if file_type.is_file() {
-                EntryKind::File
-            } else {
-                EntryKind::Other
-            };
-            entries.push(EntryInfo {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                kind,
-                size_bytes: meta.len(),
-                modified_unix_secs: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
-            });
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-
+        let (entries, truncated) = self.workspace.cap_list(&resolved.relative).await?;
         Ok(ListFilesOutput {
             path: resolved.relative,
             entries,
@@ -416,7 +554,7 @@ impl TypedTool for ListFilesTool {
 // ---------------------------------------------------------------------------
 
 /// Input for `read_file`: `{"path": "README.md"}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadFileInput {
     /// File to read, relative to the workspace root.
@@ -460,44 +598,18 @@ impl TypedTool for ReadFileTool {
     type Output = ReadFileOutput;
 
     async fn run(&self, input: ReadFileInput) -> Result<ReadFileOutput, ToolError> {
-        let requested = &input.path;
-        let resolved = self.workspace.resolve(requested).await?;
-
-        let meta = tokio::fs::symlink_metadata(&resolved.absolute)
-            .await
-            .map_err(|e| ToolError::io(format!("inspecting '{requested}'"), e))?;
-        if !meta.is_file() {
-            return Err(ToolError::WrongKind {
-                path: requested.clone(),
-                expected: "file",
-            });
-        }
-
+        let requested = input.path.clone();
+        let resolved = self.workspace.resolve(&requested).await?;
         let limit = input
             .max_bytes
             .unwrap_or(DEFAULT_MAX_READ_BYTES)
             .min(HARD_MAX_READ_BYTES);
-
-        // Read at most `limit + 1` bytes: one extra byte tells us the file is
-        // too large without ever loading the whole thing.
-        let file = tokio::fs::File::open(&resolved.absolute)
-            .await
-            .map_err(|e| ToolError::io(format!("opening '{requested}'"), e))?;
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| ToolError::io(format!("reading '{requested}'"), e))?;
-
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-            return Err(ToolError::FileTooLarge {
-                path: requested.clone(),
-                limit,
-            });
-        }
+        let bytes = self
+            .workspace
+            .cap_read_bounded(&resolved.relative, limit)
+            .await?;
         let size_bytes = bytes.len();
-        let content =
-            String::from_utf8(bytes).map_err(|_| ToolError::InvalidUtf8(requested.clone()))?;
+        let content = String::from_utf8(bytes).map_err(|_| ToolError::InvalidUtf8(requested))?;
 
         Ok(ReadFileOutput {
             path: resolved.relative,
@@ -512,7 +624,7 @@ impl TypedTool for ReadFileTool {
 // ---------------------------------------------------------------------------
 
 /// Input for `write_file`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteFileInput {
     /// File path to create/write, relative to the workspace root.
@@ -557,67 +669,18 @@ impl TypedTool for WriteFileTool {
     type Output = WriteFileOutput;
 
     async fn run(&self, input: WriteFileInput) -> Result<WriteFileOutput, ToolError> {
-        let requested = &input.path;
-        let resolved = self.workspace.resolve_for_write(requested).await?;
-
-        let existing_meta = match tokio::fs::symlink_metadata(&resolved.absolute).await {
-            Ok(meta) => Some(meta),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(ToolError::io(format!("inspecting '{requested}'"), e)),
-        };
-
-        if let Some(meta) = &existing_meta {
-            if meta.file_type().is_symlink() {
-                return Err(ToolError::SymlinkNotAllowed(requested.clone()));
-            }
-            if !meta.is_file() {
-                return Err(ToolError::WrongKind {
-                    path: requested.clone(),
-                    expected: "file",
-                });
-            }
-            if !input.overwrite {
-                return Err(ToolError::AlreadyExists(requested.clone()));
-            }
-        }
-
-        let bytes = input.content.as_bytes();
-        let overwritten = existing_meta.is_some();
-
-        if overwritten {
-            // Explicit overwrite only. TOCTOU note: path checks are not atomic (documented limitation).
-            tokio::fs::write(&resolved.absolute, bytes)
-                .await
-                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
-        } else {
-            use tokio::io::AsyncWriteExt;
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&resolved.absolute)
-                .await
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        ToolError::AlreadyExists(requested.clone())
-                    } else if e.kind() == io::ErrorKind::NotFound {
-                        // Parent missing or invalid path component; resolve_for_write should catch this,
-                        // but keep a clear error if a race occurs.
-                        ToolError::NotFound(requested.clone())
-                    } else {
-                        ToolError::io(format!("writing '{requested}'"), e)
-                    }
-                })?;
-            file.write_all(bytes)
-                .await
-                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
-            file.flush()
-                .await
-                .map_err(|e| ToolError::io(format!("writing '{requested}'"), e))?;
-        }
+        let requested = input.path.clone();
+        let resolved = self.workspace.resolve_for_write(&requested).await?;
+        let bytes = input.content.into_bytes();
+        let bytes_written = bytes.len();
+        let overwritten = self
+            .workspace
+            .cap_write(&resolved.relative, bytes, input.overwrite)
+            .await?;
 
         Ok(WriteFileOutput {
             path: resolved.relative,
-            bytes_written: bytes.len(),
+            bytes_written,
             overwritten,
         })
     }
@@ -900,6 +963,39 @@ mod tests {
             .map(|e| e["kind"].clone())
             .collect();
         assert_eq!(kinds, [json!("symlink"), json!("symlink")]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capability_helpers_reject_symlinks_at_the_open_step() {
+        // The helper re-checks through the directory handle even when a caller
+        // already produced a `ResolvedPath`. This covers a component replaced
+        // between lexical validation and the actual open.
+        use std::os::unix::fs::symlink;
+        let f = fixture();
+        symlink(
+            f.outside_dir.join("secret.txt"),
+            f.workspace.root().join("escape.txt"),
+        )
+        .unwrap();
+
+        let err = f
+            .workspace
+            .cap_read_bounded("escape.txt", 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::SymlinkNotAllowed(_)), "{err}");
+
+        let err = f
+            .workspace
+            .cap_write("escape.txt", b"x".to_vec(), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::SymlinkNotAllowed(_)), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(f.outside_dir.join("secret.txt")).unwrap(),
+            "top secret"
+        );
     }
 
     #[test]

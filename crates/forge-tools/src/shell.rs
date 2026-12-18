@@ -42,7 +42,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use forge_core::{Permission, ToolError, TypedTool};
+#[cfg(unix)]
+use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
+use nix::unistd::Pid;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, warn};
@@ -146,7 +154,7 @@ fn tokenize(command: &str) -> Vec<String> {
 }
 
 /// Input for `shell`: `{"command": "cargo test"}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShellInput {
     /// Program and arguments separated by whitespace (no shell syntax).
@@ -193,6 +201,62 @@ impl ShellTool {
 struct Captured {
     bytes: Vec<u8>,
     truncated: bool,
+}
+
+/// Best-effort cleanup for a Unix process group. The child is made the leader
+/// of a new group with `process_group(0)`, so one `killpg` covers the direct
+/// child and any descendants that did not deliberately leave the group.
+///
+/// The guard is armed only while the child may still be alive. It is disarmed
+/// after a normal exit so a recycled PGID can never be signalled later.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ProcessGroupGuard {
+    pgid: Option<Pid>,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    /// `tokio::process::Child::id()` returns `Option<u32>` on Unix. It is
+    /// normally `Some` immediately after spawn; `None` simply leaves the guard
+    /// unarmed rather than panicking in a tool.
+    fn new(child_pid: Option<u32>) -> Self {
+        let pgid = child_pid
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .map(Pid::from_raw);
+        Self {
+            pgid,
+            armed: pgid.is_some(),
+        }
+    }
+
+    fn kill(&self) -> nix::Result<()> {
+        if self.armed {
+            if let Some(pgid) = self.pgid {
+                return killpg(pgid, Signal::SIGKILL);
+            }
+        }
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        // This is the cancellation path: the engine drops the tool future and
+        // `kill_on_drop` handles the leader while this handles descendants.
+        if self.armed {
+            if let Err(error) = self.kill() {
+                warn!(error = %error, "failed to kill process group on drop");
+            }
+        }
+    }
 }
 
 /// Reads `reader` to the end but keeps at most `cap` bytes. The rest is read
@@ -265,6 +329,12 @@ impl TypedTool for ShellTool {
             }
         }
 
+        // Put the child in its own process group so timeout/cancellation can
+        // signal descendants as well as the direct child. This is Unix-only;
+        // Windows keeps the previous direct-child behaviour (documented).
+        #[cfg(unix)]
+        std_command.process_group(0);
+
         let mut command = tokio::process::Command::from(std_command);
         // If this future is dropped (task timeout, cancellation), kill the child.
         command.kill_on_drop(true);
@@ -273,6 +343,8 @@ impl TypedTool for ShellTool {
         let mut child = command
             .spawn()
             .map_err(|e| ToolError::io(format!("starting '{program}'"), e))?;
+        #[cfg(unix)]
+        let mut group_guard = ProcessGroupGuard::new(child.id());
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -290,17 +362,33 @@ impl TypedTool for ShellTool {
         .await;
 
         let (status, out, err) = match outcome {
-            Ok((status, out, err)) => (
-                status.map_err(|e| ToolError::io(format!("waiting for '{program}'"), e))?,
-                out.map_err(|e| ToolError::io(format!("reading stdout of '{program}'"), e))?,
-                err.map_err(|e| ToolError::io(format!("reading stderr of '{program}'"), e))?,
-            ),
+            Ok((status, out, err)) => {
+                let status =
+                    status.map_err(|e| ToolError::io(format!("waiting for '{program}'"), e))?;
+                let out =
+                    out.map_err(|e| ToolError::io(format!("reading stdout of '{program}'"), e))?;
+                let err =
+                    err.map_err(|e| ToolError::io(format!("reading stderr of '{program}'"), e))?;
+                // All pipes reached EOF, so no descendant is holding them open.
+                // Only now is it safe to forget the (possibly recycled) PGID.
+                #[cfg(unix)]
+                group_guard.disarm();
+                (status, out, err)
+            }
             Err(_elapsed) => {
-                warn!(%program, ?limit, "command timed out; killing it");
-                // `kill` sends SIGKILL and then waits, so the child is reaped.
+                warn!(%program, ?limit, "command timed out; killing its process group");
+                #[cfg(unix)]
+                {
+                    if let Err(error) = group_guard.kill() {
+                        warn!(%program, error = %error, "failed to kill timed-out process group");
+                    }
+                }
+                // `kill` sends SIGKILL and then waits, so the leader is reaped.
                 if let Err(e) = child.kill().await {
                     warn!(%program, error = %e, "failed to kill timed-out command");
                 }
+                #[cfg(unix)]
+                group_guard.disarm();
                 return Err(ToolError::CommandTimedOut(limit));
             }
         };
@@ -514,6 +602,104 @@ mod tests {
             .any(|entry| {
                 std::fs::read(entry.path().join("cmdline")).is_ok_and(|c| c == wanted.as_bytes())
             })
+    }
+
+    /// Creates a helper script that starts a uniquely identifiable descendant
+    /// and publishes its PID. The shell tool may only run this exact script.
+    #[cfg(target_os = "linux")]
+    fn descendant_script(dir: &tempfile::TempDir, marker: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("spawn-descendant.sh");
+        let pidfile = dir.path().join("descendant.pid");
+        let body = format!(
+            "#!/bin/sh\nsleep {marker} &\necho $! > \"{}\"\nwait\n",
+            pidfile.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (script, pidfile)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_pid(pidfile: &Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("descendant script did not publish its PID");
+    }
+
+    /// `/proc/<pid>` can linger briefly as a zombie; treat that as gone.
+    #[cfg(target_os = "linux")]
+    fn pid_is_alive(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until_gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = "4245.3";
+        let (script, pidfile) = descendant_script(&dir, marker);
+        let policy = ShellPolicy::new(dir.path())
+            .allow(script.to_string_lossy().as_ref())
+            .with_timeout(Duration::from_millis(150));
+        let t = tool(policy);
+        let command = format!("{} {}", script.display(), pidfile.display());
+        let err = run(&t, &command).await.unwrap_err();
+        assert!(matches!(err, ToolError::CommandTimedOut(_)), "{err}");
+        let pid = wait_for_pid(&pidfile).await;
+        assert!(
+            wait_until_gone(pid).await,
+            "descendant {pid} survived the timeout"
+        );
+        assert!(
+            !process_exists(&["sleep", marker]),
+            "descendant command line survived the timeout"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancellation_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = "4246.7";
+        let (script, pidfile) = descendant_script(&dir, marker);
+        let policy = ShellPolicy::new(dir.path()).allow(script.to_string_lossy().as_ref());
+        let t = tool(policy);
+        let command = format!("{} {}", script.display(), pidfile.display());
+        let spawned = tokio::spawn(async move { run(&t, &command).await });
+        let pid = wait_for_pid(&pidfile).await;
+        spawned.abort();
+        let _ = spawned.await;
+        assert!(
+            wait_until_gone(pid).await,
+            "descendant {pid} survived cancellation"
+        );
+        assert!(
+            !process_exists(&["sleep", marker]),
+            "descendant command line survived cancellation"
+        );
     }
 
     #[cfg(target_os = "linux")]

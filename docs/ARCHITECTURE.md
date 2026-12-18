@@ -61,9 +61,11 @@ sequenceDiagram
 | Resolve tools / deps | `ToolRegistry::get`, DAG validation/readiness in `ForgeEngine` |
 | Resolve output refs | `forge-runtime/src/refs.rs` (`{{op.output...}}`) |
 | Check permissions | `validate` (pre-flight) and `executor::execute_one` (re-check) |
-| Schedule | `Scheduler::run` → `run_bounded` (`scheduler.rs`) |
+| Schedule | `ForgeEngine` dependency-ready loop (`JoinSet` + bounded concurrency) |
 | Execute | `executor::execute_one` |
-| Collect / report | `BatchOutcome`, `ExecutionReport::new` |
+| Collect / report | `ExecutionReport::new` |
+| Progress events | `forge-runtime/src/events.rs` (`ProgressEvent`, `run_with_events`) |
+| History | `forge-runtime/src/history.rs` (append/read `.forge/history.jsonl`) |
 
 ## Task state machine
 

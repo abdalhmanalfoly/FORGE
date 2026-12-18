@@ -18,12 +18,16 @@
 //! [`ToolRegistry::register`].
 
 pub mod engine;
+pub mod events;
 pub mod executor;
+pub mod history;
 pub mod refs;
 pub mod registry;
 pub mod scheduler;
 
 pub use engine::{EngineConfig, ForgeEngine};
+pub use events::ProgressEvent;
+pub use history::{HistoryError, HistoryRecord, HistoryStore, HistoryTask};
 pub use registry::ToolRegistry;
 pub use scheduler::{BatchOutcome, ExecutionPolicy, Job, Scheduler, Termination};
 // Re-exported so callers can create and pass cancellation tokens without
