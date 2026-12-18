@@ -1328,10 +1328,62 @@ async fn progress_events_report_skipped_operations() {
     while let Ok(e) = rx.try_recv() {
         events.push(e);
     }
-    let skipped = events.iter().find(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, skipped, .. } if operation_id=="b" && *skipped));
+    let skipped = events
+        .iter()
+        .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, skipped, .. } if operation_id=="b" && *skipped));
+    let started = events
+        .iter()
+        .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationStarted { operation_id, .. } if operation_id=="b"));
     assert!(
         skipped.is_some(),
         "expected skipped event for b: {events:?}"
+    );
+    assert!(
+        started.is_some(),
+        "expected started event for b: {events:?}"
+    );
+    assert!(
+        started < skipped,
+        "b finished before it started: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn progress_events_pair_start_and_finish_for_runtime_resolution_failure() {
+    let (engine, _) = engine(2);
+    let mut task = Task::new(
+        "t",
+        vec![
+            Operation::new("sleep", json!({"millis": 1})).with_id("a"),
+            Operation::new("sleep", json!({"millis": "{{a.output.missing}}"}))
+                .with_id("b")
+                .with_depends_on(["a"]),
+        ],
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = engine.run_with_events(&mut task, tx).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    let started = events
+        .iter()
+        .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationStarted { operation_id, .. } if operation_id=="b"));
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, forge_runtime::ProgressEvent::OperationFinished { operation_id, .. } if operation_id=="b"));
+    assert!(
+        started.is_some(),
+        "expected started event for b: {events:?}"
+    );
+    assert!(
+        finished.is_some(),
+        "expected finished event for b: {events:?}"
+    );
+    assert!(
+        started < finished,
+        "b finished before it started: {events:?}"
     );
 }
 

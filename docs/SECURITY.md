@@ -62,7 +62,9 @@ through that handle. Path validation still happens before I/O:
 
 The cap-std handle is a defense-in-depth hardening step: even if validation and
 open are separated, path resolution during the syscall is relative to the opened
-workspace directory capability rather than an ambient host path.
+workspace directory capability rather than an ambient host path. The
+capability-level recheck covers the target component; it is not an atomic
+recheck of every ancestor.
 
 Covered by tests: `../` traversal (several shapes), absolute paths outside,
 symlinks to files and directories outside and inside, missing files, wrong kinds,

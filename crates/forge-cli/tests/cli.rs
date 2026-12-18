@@ -643,6 +643,18 @@ fn history_records_runs_and_stays_metadata_only() {
     let out = forge(&["--workspace", &ws, "history"]);
     assert_eq!(code(&out), 0);
     assert!(stdout(&out).contains("forge replay"), "{}", stdout(&out));
+
+    let out = forge(&[
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+        "history",
+        "--limit",
+        "0",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["records"].as_array().unwrap().len(), 0);
 }
 
 #[test]
@@ -719,16 +731,14 @@ fn history_tolerates_malformed_lines() {
     let ws = dir.path().display().to_string();
     let forge_dir = dir.path().join(".forge");
     std::fs::create_dir(&forge_dir).unwrap();
-    std::fs::write(
-        forge_dir.join("history.jsonl"),
-        "garbage\n{\"version\":999}\n",
-    )
-    .unwrap();
+    let mut content = b"garbage\n{\"version\":999}\n".to_vec();
+    content.extend_from_slice(&[0xff, b'\n']);
+    std::fs::write(forge_dir.join("history.jsonl"), content).unwrap();
     let out = forge(&["--workspace", &ws, "--format", "json", "history"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let value = json(&out);
     assert_eq!(value["records"].as_array().unwrap().len(), 0);
-    assert_eq!(value["malformed_lines"], 2);
+    assert_eq!(value["malformed_lines"], 3);
 }
 
 #[test]

@@ -295,8 +295,8 @@ impl Workspace {
     }
 
     /// Reads at most `limit + 1` bytes through the capability handle. The
-    /// symlink check is repeated here so a component swapped after `resolve`
-    /// cannot be followed as a symlink.
+    /// target is re-checked here, but intermediate components remain subject
+    /// to the documented same-root TOCTOU limits.
     pub async fn cap_read_bounded(&self, relative: &str, limit: u64) -> Result<Vec<u8>, ToolError> {
         let dir = Arc::clone(&self.cap_dir);
         let path = relative.to_owned();
@@ -968,9 +968,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn capability_helpers_reject_symlinks_at_the_open_step() {
-        // The helper re-checks through the directory handle even when a caller
-        // already produced a `ResolvedPath`. This covers a component replaced
-        // between lexical validation and the actual open.
+        // The helper re-checks the target through the directory handle even
+        // when a caller already produced a `ResolvedPath`. This covers a final
+        // component replaced between validation and the actual open; an
+        // intermediate component swap remains a documented residual race.
         use std::os::unix::fs::symlink;
         let f = fixture();
         symlink(

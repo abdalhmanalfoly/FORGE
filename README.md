@@ -349,19 +349,23 @@ Contains:
 
 `ForgeEngine::run_with_events` and `run_with_cancel_and_events` send typed
 `ProgressEvent`s (`TaskStarted`, `OperationStarted`, `OperationFinished`,
-`TaskFinished`) over an `mpsc::UnboundedSender`. Payloads contain IDs, names,
-status flags, durations, attempt counts and coarse error categories. Tool
-inputs, outputs and raw error text are never included. If the receiver is
-closed, emission is best-effort and never fails the task. The CLI renders these
-events on **stderr**; `--format json` stdout remains only the final report.
+`TaskFinished`) over an `mpsc::UnboundedSender`. Every operation emits one
+`OperationStarted` followed by one `OperationFinished`, including failures before
+a tool future spawns and operations skipped by dependency propagation. Payloads
+contain IDs, names, status flags, durations, attempt counts and coarse error
+categories. Tool inputs, outputs and raw error text are never included. If the
+receiver is closed, emission is best-effort and never fails the task. The CLI
+renders these events on **stderr**; `--format json` stdout remains only the final
+report.
 
 ### History and replay
 
 Successful runs, rejected tasks and task-level failures are appended to
 `<workspace>/.forge/history.jsonl` as metadata-only JSONL records (IDs, tool
 names, statuses, durations, timestamps, granted permissions, redacted error
-categories). Missing files yield an empty history; malformed lines are counted
-and skipped; record-count and byte limits trim oldest entries. Unix permission
+categories). Missing files yield an empty history; malformed lines (including
+invalid UTF-8) are counted and skipped; record-count and byte limits trim oldest
+entries. Unix permission
 hardening (`0700` directory / `0600` file) is applied where supported. History
 write failures warn on stderr but do not change the run result.
 
@@ -449,8 +453,8 @@ Verified in this environment (2026-12-18, `PATH=/c/Users/A1/.cargo/bin:$PATH`):
 - `cargo fmt --all --check`: **PASS**
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**
 - `cargo test --workspace`: **PASS** — forge-cli 25, forge-core 24,
-  forge-runtime 62 (50 engine + 12 history/events unit tests), forge-tools 36,
-  doc-tests 0; 147 tests total, 0 failed
+  forge-runtime 65 (51 engine + 14 history/events unit tests), forge-tools 36,
+  doc-tests 0; 150 tests total, 0 failed
 - Targeted V1.3 tests: progress events, CLI progress/history/replay/schema,
   history concurrency/retention/malformed input, filesystem symlink hardening
 - Unix-only shell/process-group code: `cargo check` and `cargo clippy` against
@@ -468,10 +472,11 @@ code; see `docs/RELEASE_STATUS.md` for release-by-release evidence.
 
 A scheduler benchmark exists at `crates/forge-runtime/benches/scheduling.rs` (and is documented in the project).
 
-The documented results show:
+V1.3 results measured in this environment (2026-12-18):
 - for wait/I-O-style workloads, concurrency scales close to the configured limit
-- engine overhead is small (about ~1 microsecond per operation in the no-op benchmark)
-- measurements were taken on a 1-vCPU environment, so they do not represent CPU-bound parallel speedup
+- no-op overhead was about 9-26 us/op depending on mode and concurrency limit;
+  the older ~1 microsecond claim was not reproduced here
+- results are host-specific and do not represent CPU-bound parallel speedup
 
 ---
 
