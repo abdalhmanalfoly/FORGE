@@ -514,3 +514,204 @@ Verification environment: Rust toolchain available at `C:\Users\A1\.cargo\bin`; 
 **Tests required:** V1.3 gate commands.  
 **Security considerations:** Same as FORGE-022.  
 **Verification command:** `gh pr view --json number,url,state,headRefName,baseRefName`
+
+## V1.4 — Execution Replay, Recovery & Runtime Extensibility (local, unreleased)
+
+All V1.4 tasks below are implemented and verified locally on `feature/forge-v1.4`.
+No push, PR, merge, tag, release, or V1.5 work was performed.
+
+## Task FORGE-025
+**Title:** Versioned, storage-agnostic execution state model  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** V1.3 baseline (`8fc053c`)  
+**Files affected:** `crates/forge-runtime/src/state.rs`  
+**Objective:** Define a versioned state model that excludes inputs, outputs, secrets, and raw errors.  
+**Implementation plan:** Lifecycle/operation status enums with explicit transitions; validation at load; conservative `side_effecting` default; `Uncertain` distinct from `Interrupted`.  
+**Acceptance criteria:** `EXECUTION_STATE_VERSION = 1`; validation rejects unknown versions, duplicate/empty IDs, bad dependencies, and inconsistent states; no sensitive fields in the model.  
+**Tests required:** State round-trip, invalid transition, completed-state consistency.  
+**Security considerations:** Redaction by construction, not by serialization filtering.  
+**Verification command:** `cargo test -p forge-runtime --lib state::tests`
+
+## Task FORGE-026
+**Title:** Execution state store trait and filesystem implementation  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-025  
+**Files affected:** `crates/forge-runtime/src/store.rs`, `crates/forge-core/src/error.rs`  
+**Objective:** Provide atomic, locked, revision-checked persistence without coupling `forge-core` to storage.  
+**Implementation plan:** `ExecutionStateStore` trait; `FsExecutionStateStore` with temp+sync+rename writes, per-execution advisory locks, immutable checkpoints, strict restore with opt-in older-checkpoint fallback.  
+**Acceptance criteria:** Conflict/corruption/incompatibility are typed errors; compatible checkpoints restore consistently; concurrent writers cannot both win at the same revision.  
+**Tests required:** 13 store tests covering round-trip, immutability, conflicts, corruption, version/dependency mismatch, fallback, and concurrency.  
+**Security considerations:** No secrets in persisted files; advisory locks are cooperative.  
+**Verification command:** `cargo test -p forge-runtime --lib store::tests`
+
+## Task FORGE-027
+**Title:** Engine execution-start and terminal checkpoints  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-026  
+**Files affected:** `crates/forge-runtime/src/engine.rs`, `crates/forge-runtime/src/lib.rs`  
+**Objective:** Make persistence opt-in and record durable execution boundaries.  
+**Implementation plan:** `ForgeEngine::with_state_store`; record terminal results defensively; never copy raw errors into state.  
+**Acceptance criteria:** Without a store, V1.3 behavior is unchanged; with a store, start/terminal checkpoints exist and terminal lifecycle matches the task result.  
+**Tests required:** Engine integration test for persisted state/checkpoints and secret redaction.  
+**Security considerations:** Coarse error kinds only.  
+**Verification command:** `cargo test -p forge-runtime --test engine state_store_records_checkpoints_without_sensitive_data`
+
+## Task FORGE-028
+**Title:** Per-operation checkpoints on all execution paths  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-027  
+**Files affected:** `crates/forge-runtime/src/engine.rs`  
+**Objective:** Cover spawn, success, failure, skip, pre-spawn failure, join error, panic, cancellation, deadline, and pending-fill paths.  
+**Implementation plan:** `checkpoint_operation_started` / `checkpoint_operation_finished`; unknown outcomes become `Uncertain` for side-effecting tools.  
+**Acceptance criteria:** Every operation has a durable terminal-or-uncertain state when a store is configured; no pending op is silently re-run.  
+**Tests required:** Engine integration test asserting uncertain status after a side-effecting panic.  
+**Security considerations:** Raw panic text is never stored.  
+**Verification command:** `cargo test -p forge-runtime --test engine state_store_marks_panicked_side_effecting_operation_uncertain`
+
+## Task FORGE-029
+**Title:** Conservative recovery planner  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-025, FORGE-026  
+**Files affected:** `crates/forge-runtime/src/recovery.rs`, `crates/forge-runtime/src/lib.rs`  
+**Objective:** Produce a read-only plan from validated persisted state.  
+**Implementation plan:** `plan_recovery`, `RecoveryDecision`, `RecoveryAction`, `RecoveryPlan`, coarse reason categories, no automatic retry by default.  
+**Acceptance criteria:** Durable successes are reused; uncertain/running ops require manual decision; no plan executes a tool.  
+**Tests required:** Unit tests for default options, retry opt-in, uncertain handling, and redaction.  
+**Security considerations:** No tool dispatch from recovery code.  
+**Verification command:** `cargo test -p forge-runtime --lib recovery::tests`
+
+## Task FORGE-030
+**Title:** Recovery policies and state settlement  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-029  
+**Files affected:** `crates/forge-runtime/src/recovery.rs`  
+**Objective:** Apply only non-fabricating bookkeeping and settle lifecycle safely.  
+**Implementation plan:** `apply_recovery_plan`, `RecoveryAttempt` recording, `Interrupted`/`Uncertain` settlement.  
+**Acceptance criteria:** Application never fabricates a success, never resumes a side effect, and records attempts.  
+**Tests required:** Unit tests for read-only retry selection, interrupted running ops, and uncertain ops.  
+**Security considerations:** Application is in-memory; the caller persists explicitly.  
+**Verification command:** `cargo test -p forge-runtime --lib recovery::tests`
+
+## Task FORGE-031
+**Title:** Idempotency metadata and in-process ledger  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-025  
+**Files affected:** `crates/forge-runtime/src/capabilities.rs`  
+**Objective:** Provide identifier-only keys and a bounded in-process attempt guard.  
+**Implementation plan:** `IdempotencyKey`, `IdempotencyLedger`, `IdempotencyDecision` with mutex-protected map and poison recovery.  
+**Acceptance criteria:** Keys exclude inputs; delimiter-bearing identifiers cannot collide; limit is enforced.  
+**Tests required:** Determinism/collision, first/duplicate/limit/forget tests.  
+**Security considerations:** Explicitly not an exactly-once guarantee.  
+**Verification command:** `cargo test -p forge-runtime --lib capabilities::tests`
+
+## Task FORGE-032
+**Title:** Explicit manual decision for uncertain operations  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-029, FORGE-030  
+**Files affected:** `crates/forge-runtime/src/recovery.rs`  
+**Objective:** Require an operator action to resolve `Uncertain`.  
+**Implementation plan:** `resolve_uncertain_manually` with validated target states and recorded reason kind.  
+**Acceptance criteria:** Invalid targets rejected; successful decision recorded; lifecycle settled conservatively.  
+**Tests required:** Explicit resolution and invalid target tests.  
+**Security considerations:** Reason kind is caller-supplied metadata; callers must not put secrets in it.  
+**Verification command:** `cargo test -p forge-runtime --lib recovery::tests`
+
+## Task FORGE-033
+**Title:** Read-only replay timeline API  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-026  
+**Files affected:** `crates/forge-runtime/src/replay.rs`, `crates/forge-runtime/src/lib.rs`  
+**Objective:** Render validated checkpoints as a deterministic, redacted timeline.  
+**Implementation plan:** `build_timeline`, `summarize_timeline`, `find_frame`, `render_timeline_text`, `timeline_json`.  
+**Acceptance criteria:** No tool inputs/outputs/raw errors in any view; malformed/foreign checkpoints skipped and counted; no execution path.  
+**Tests required:** Missing execution, sorted redacted timeline, malformed/foreign checkpoint, summary tests.  
+**Security considerations:** Purely read-only.  
+**Verification command:** `cargo test -p forge-runtime --lib replay::tests`
+
+## Task FORGE-034
+**Title:** CLI execution inspection and recovery planning commands  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-033, FORGE-029  
+**Files affected:** `crates/forge-cli/src/commands.rs`, `crates/forge-cli/tests/cli.rs`, `crates/forge-cli/Cargo.toml`  
+**Objective:** Expose read-only inspection without changing V1.3 commands.  
+**Implementation plan:** `executions`, `execution`, `recovery-plan`, `recovery-verify`, and opt-in global `--state-store[=BOOL]`.  
+**Acceptance criteria:** Commands never execute tools; output is text/JSON; invalid IDs are usage errors; V1.3 `replay` still works.  
+**Tests required:** 28 CLI tests including opt-in store, read-only inspection, and invalid ID rejection.  
+**Security considerations:** No secret values in CLI output.  
+**Verification command:** `cargo test -p forge-cli --test cli`
+
+## Task FORGE-035
+**Title:** Tool capability metadata API  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-025  
+**Files affected:** `crates/forge-runtime/src/capabilities.rs`, `crates/forge-runtime/src/lib.rs`  
+**Objective:** Let tool authors declare side-effect/idempotency metadata explicitly.  
+**Implementation plan:** `ToolMetadata`, `ToolCapabilities` (object-safe, no blanket impl), conservative constructors.  
+**Acceptance criteria:** Missing declaration means side-effectful/unknown; metadata contains no inputs or secrets.  
+**Tests required:** Explicit/object-safety and conservative default tests.  
+**Security considerations:** Declarations are trusted metadata, not proofs.  
+**Verification command:** `cargo test -p forge-runtime --lib capabilities::tests`
+
+## Task FORGE-036
+**Title:** Registry metadata registration and conservative defaults  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-035  
+**Files affected:** `crates/forge-runtime/src/registry.rs`, `crates/forge-runtime/src/engine.rs`  
+**Objective:** Wire capability declarations into state/recovery decisions additively.  
+**Implementation plan:** `register_capable`, `register_with_metadata`, `register_arc_with_metadata`, `metadata`, `metadata_iter`, `side_effecting_map`.  
+**Acceptance criteria:** Existing registration APIs unchanged; unregistered/unknown tools stay side-effectful.  
+**Tests required:** Registry/default override tests.  
+**Security considerations:** Unknown tools never considered safe to retry.  
+**Verification command:** `cargo test -p forge-runtime --lib capabilities::tests side_effecting_map`
+
+## Task FORGE-037
+**Title:** Custom tool extensibility with explicit capabilities  
+**Release:** 1.4  
+**Priority:** P1  
+**Status:** Completed  
+**Dependencies:** FORGE-035, FORGE-036  
+**Files affected:** `crates/forge-runtime/src/registry.rs`, `crates/forge-runtime/src/capabilities.rs`  
+**Objective:** Allow locally authored tools to opt into metadata without changing core traits.  
+**Implementation plan:** Public registration paths plus object-safe `dyn ToolCapabilities`; documented extension workflow.  
+**Acceptance criteria:** A third-party tool can register with metadata; no blanket policy is imposed; crate boundaries unchanged.  
+**Tests required:** Object-safety and registration tests.  
+**Security considerations:** Capability declarations are supplied by the tool author.  
+**Verification command:** `cargo test -p forge-runtime --lib capabilities::tests capabilities_are_explicit_and_object_safe`
+
+## Task FORGE-038
+**Title:** State integrity verification and explicit migration  
+**Release:** 1.4  
+**Priority:** P0  
+**Status:** Completed  
+**Dependencies:** FORGE-026  
+**Files affected:** `crates/forge-runtime/src/integrity.rs`, `crates/forge-runtime/src/lib.rs`, `crates/forge-cli/src/commands.rs`  
+**Objective:** Verify persisted state/checkpoints and accept only supported schema versions.  
+**Implementation plan:** `verify_execution`, `IntegrityReport`, `migrate_state_json`; CLI `recovery-verify`.  
+**Acceptance criteria:** Missing state is a report; corrupt checkpoints counted; incompatible versions rejected without silent discard.  
+**Tests required:** 4 integrity tests including clean, missing, corrupt, and version rejection.  
+**Security considerations:** Issue details contain coarse kinds and UUIDs only.  
+**Verification command:** `cargo test -p forge-runtime --lib integrity::tests`

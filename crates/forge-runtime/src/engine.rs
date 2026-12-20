@@ -23,7 +23,7 @@
 //! * **Async**: `run` is `async` because it awaits the scheduler (I/O-bound
 //!   tools, timers and cancellation).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,8 @@ use crate::executor::{ExecuteRequest, execute_one};
 use crate::refs::resolve_input;
 use crate::registry::ToolRegistry;
 use crate::scheduler::{Scheduler, Termination};
+use crate::state::{ExecutionLifecycle, ExecutionState, OperationRunStatus};
+use crate::store::{CheckpointKind, CheckpointRecord, ExecutionStateStore, FsExecutionStateStore};
 
 /// Upper bound on operations per task, to keep memory use predictable.
 pub const MAX_OPERATIONS_PER_TASK: usize = 1_000;
@@ -67,11 +69,146 @@ impl Default for EngineConfig {
     }
 }
 
+struct RunStateCtx {
+    store: Arc<dyn ExecutionStateStore>,
+    state: ExecutionState,
+    /// Last revision known to be durable. Optimistic conflicts are checked
+    /// against this, not against the in-memory revision that already includes
+    /// unpersisted transitions.
+    persisted_revision: u64,
+}
+
+impl RunStateCtx {
+    fn new(store: Arc<dyn ExecutionStateStore>, state: ExecutionState) -> Self {
+        Self {
+            store,
+            state,
+            persisted_revision: 0,
+        }
+    }
+
+    fn checkpoint(&mut self, kind: CheckpointKind) -> Result<(), ForgeError> {
+        let expected = self.persisted_revision;
+        let now = FsExecutionStateStore::now_unix_ms();
+        let cp = CheckpointRecord::new(kind, self.state.clone(), now);
+        self.store
+            .save_checkpoint_and_state(&cp, Some(expected))
+            .map_err(|e| ForgeError::StateStore {
+                context: "saving checkpoint/state".to_string(),
+                message: e.to_string(),
+            })?;
+        self.persisted_revision = cp.state.revision;
+        self.state = cp.state;
+        Ok(())
+    }
+}
+
+fn coarse_error_kind(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout".to_owned()
+    } else if lower.contains("cancel") {
+        "cancelled".to_owned()
+    } else if lower.contains("permission") || lower.contains("not allowed") {
+        "permission_denied".to_owned()
+    } else if lower.contains("invalid") || lower.contains("unknown tool") {
+        "invalid_input".to_owned()
+    } else if lower.contains("depend")
+        || lower.contains("skipped")
+        || lower.contains("not executed")
+    {
+        "dependency".to_owned()
+    } else if lower.contains("panic") || lower.contains("aborted") {
+        "interrupted".to_owned()
+    } else {
+        "error".to_owned()
+    }
+}
+
+/// Records the safe boundary where a tool is about to be invoked.
+fn checkpoint_operation_started(
+    ctx: Option<&mut RunStateCtx>,
+    operation_id: &str,
+    now: u64,
+) -> Result<(), ForgeError> {
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
+    // Only fresh pending operations are started here. Interrupted/uncertain
+    // operations are never resumed implicitly.
+    if ctx
+        .state
+        .operation(operation_id)
+        .is_none_or(|op| op.status != OperationRunStatus::Pending)
+    {
+        return Ok(());
+    }
+    ctx.state
+        .transition_operation(operation_id, OperationRunStatus::Running, now)
+        .map_err(|e| ForgeError::StateStore {
+            context: "marking operation running".to_owned(),
+            message: e.to_string(),
+        })?;
+    ctx.checkpoint(CheckpointKind::OperationStarted)?;
+    Ok(())
+}
+
+/// Records a durable terminal (or interrupted/uncertain) outcome. Raw error
+/// text, tool inputs and outputs are never copied into the state.
+// The explicit metadata fields keep each checkpoint self-describing and
+// auditable; grouping them into a struct would only obscure the call sites.
+#[allow(clippy::too_many_arguments)]
+fn checkpoint_operation_finished(
+    ctx: Option<&mut RunStateCtx>,
+    operation_id: &str,
+    status: OperationRunStatus,
+    attempts: u32,
+    error: Option<&str>,
+    message_kind: &str,
+    now: u64,
+    checkpoint: bool,
+) -> Result<(), ForgeError> {
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
+    let Some(current) = ctx.state.operation(operation_id).map(|op| op.status) else {
+        return Ok(());
+    };
+    if let Some(op) = ctx.state.operation_mut(operation_id) {
+        if attempts > 0 {
+            op.attempts = attempts;
+        }
+        if let Some(raw) = error {
+            op.error_kind = Some(coarse_error_kind(raw));
+        }
+        op.message_kind = Some(message_kind.to_owned());
+    }
+    if current == OperationRunStatus::Pending {
+        let _ = ctx
+            .state
+            .transition_operation(operation_id, OperationRunStatus::Running, now);
+    }
+    if current != status && current != OperationRunStatus::Uncertain {
+        let _ = ctx.state.transition_operation(operation_id, status, now);
+    }
+    if checkpoint {
+        ctx.checkpoint(CheckpointKind::OperationFinished)?;
+    }
+    Ok(())
+}
+
+fn side_effecting_by_tool_default(registry: &ToolRegistry) -> BTreeMap<String, bool> {
+    // Explicit declarations are opt-in; missing/unknown tools remain
+    // side-effecting, so recovery never blindly retries them.
+    registry.side_effecting_map()
+}
+
 /// The runtime entry point.
 pub struct ForgeEngine {
     registry: ToolRegistry,
     permissions: Arc<PermissionSet>,
     scheduler: Scheduler,
+    state_store: Option<Arc<dyn ExecutionStateStore>>,
 }
 
 impl ForgeEngine {
@@ -81,7 +218,17 @@ impl ForgeEngine {
             registry,
             permissions: Arc::new(config.permissions),
             scheduler: Scheduler::new(config.max_concurrency),
+            state_store: None,
         }
+    }
+
+    /// Attaches an optional persistent execution state store.
+    ///
+    /// When unset, behavior is unchanged from pre-V1.4 execution paths.
+    #[must_use]
+    pub fn with_state_store(mut self, store: Arc<dyn ExecutionStateStore>) -> Self {
+        self.state_store = Some(store);
+        self
     }
 
     /// Registers one more tool. The engine code does not change when tools do.
@@ -436,6 +583,24 @@ impl ForgeEngine {
         let started = Instant::now();
         let deadline = started + task.timeout();
         let concurrency = self.scheduler.effective_concurrency(task.mode);
+
+        let mut run_state = if let Some(store) = &self.state_store {
+            let now = FsExecutionStateStore::now_unix_ms();
+            let side_effecting = side_effecting_by_tool_default(&self.registry);
+            let mut state = ExecutionState::new(task, &side_effecting, now);
+            state
+                .transition_lifecycle(ExecutionLifecycle::Running, now)
+                .map_err(|e| ForgeError::StateStore {
+                    context: "initializing execution state".to_string(),
+                    message: e.to_string(),
+                })?;
+            let mut ctx = RunStateCtx::new(store.clone(), state);
+            ctx.checkpoint(CheckpointKind::ExecutionStart)?;
+            Some(ctx)
+        } else {
+            None
+        };
+
         info!(
             task_id = %task.id,
             name = %task.name,
@@ -456,8 +621,15 @@ impl ForgeEngine {
         );
 
         let outcome = self
-            .run_dag(task, deadline, cancel, concurrency, events.clone())
-            .await;
+            .run_dag(
+                task,
+                deadline,
+                cancel,
+                concurrency,
+                events.clone(),
+                run_state.as_mut(),
+            )
+            .await?;
 
         let (status, error) = match outcome.termination {
             Termination::Cancelled => {
@@ -476,6 +648,111 @@ impl ForgeEngine {
             }
         };
         task.transition(status)?;
+
+        if let Some(ctx) = run_state.as_mut() {
+            let now = FsExecutionStateStore::now_unix_ms();
+            // Defensive sync: record known terminal results from this process.
+            // No tool inputs/outputs/raw errors are persisted.
+            for r in &outcome.results {
+                let current = ctx.state.operation(&r.operation_id).map(|o| o.status);
+                let target = if r.success {
+                    OperationRunStatus::Succeeded
+                } else {
+                    let msg = r.error.as_deref().unwrap_or("").to_ascii_lowercase();
+                    if msg.contains("cancelled") {
+                        OperationRunStatus::Cancelled
+                    } else if msg.contains("skipped")
+                        || msg.contains("dependency chain did not complete")
+                        || msg.contains("not executed")
+                    {
+                        OperationRunStatus::Skipped
+                    } else {
+                        OperationRunStatus::Failed
+                    }
+                };
+                match current {
+                    Some(OperationRunStatus::Pending) => {
+                        let _ = ctx.state.transition_operation(
+                            &r.operation_id,
+                            OperationRunStatus::Running,
+                            now,
+                        );
+                        if let Some(op) = ctx.state.operation_mut(&r.operation_id) {
+                            op.attempts = r.attempts.max(1);
+                            if let Some(err) = &r.error {
+                                let l = err.to_ascii_lowercase();
+                                op.error_kind = Some(if l.contains("timeout") {
+                                    "timeout".into()
+                                } else if l.contains("cancel") {
+                                    "cancelled".into()
+                                } else if l.contains("permission") {
+                                    "permission_denied".into()
+                                } else if l.contains("invalid") {
+                                    "invalid_input".into()
+                                } else if l.contains("skipped")
+                                    || l.contains("dependency")
+                                    || l.contains("not executed")
+                                {
+                                    "dependency".into()
+                                } else {
+                                    "error".into()
+                                });
+                                op.message_kind = Some("terminal_result".into());
+                            }
+                        }
+                        let _ = ctx.state.transition_operation(&r.operation_id, target, now);
+                    }
+                    Some(OperationRunStatus::Running) => {
+                        // Terminal ToolResult was observed in-process; safe to record.
+                        if let Some(op) = ctx.state.operation_mut(&r.operation_id) {
+                            op.attempts = r.attempts.max(1);
+                            if let Some(err) = &r.error {
+                                let l = err.to_ascii_lowercase();
+                                op.error_kind = Some(if l.contains("timeout") {
+                                    "timeout".into()
+                                } else if l.contains("cancel") {
+                                    "cancelled".into()
+                                } else if l.contains("permission") {
+                                    "permission_denied".into()
+                                } else if l.contains("invalid") {
+                                    "invalid_input".into()
+                                } else if l.contains("skipped")
+                                    || l.contains("dependency")
+                                    || l.contains("not executed")
+                                {
+                                    "dependency".into()
+                                } else {
+                                    "error".into()
+                                });
+                                op.message_kind = Some("terminal_result".into());
+                            }
+                        }
+                        let _ = ctx.state.transition_operation(&r.operation_id, target, now);
+                    }
+                    Some(s) if s == target => {
+                        if let Some(op) = ctx.state.operation_mut(&r.operation_id) {
+                            if op.attempts == 0 {
+                                op.attempts = r.attempts.max(1);
+                            }
+                        }
+                    }
+                    Some(_) | None => {}
+                }
+            }
+            let lifecycle = match status {
+                TaskStatus::Completed => ExecutionLifecycle::Completed,
+                TaskStatus::Failed => ExecutionLifecycle::Failed,
+                TaskStatus::Cancelled => ExecutionLifecycle::Cancelled,
+                TaskStatus::Pending | TaskStatus::Running => ExecutionLifecycle::Failed,
+            };
+            if ctx.state.lifecycle == ExecutionLifecycle::Running {
+                let _ = ctx.state.transition_lifecycle(lifecycle, now);
+            }
+            if error.is_some() {
+                ctx.state.error_kind = Some("task_error".to_string());
+            }
+            ctx.checkpoint(CheckpointKind::ExecutionTerminal)?;
+        }
 
         let total = started.elapsed();
         debug!(task_id = %task.id, %status, ?total, "task finished");
@@ -500,7 +777,8 @@ impl ForgeEngine {
         cancel: &CancellationToken,
         concurrency: usize,
         events: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
-    ) -> crate::scheduler::BatchOutcome {
+        mut run_state: Option<&mut RunStateCtx>,
+    ) -> Result<crate::scheduler::BatchOutcome, ForgeError> {
         // Effective dependencies. Sequential mode adds an implicit chain while honoring explicit deps.
         let mut deps: Vec<Vec<String>> = task
             .operations
@@ -557,6 +835,7 @@ impl ForgeEngine {
         let mut index_by_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut termination = Termination::Completed;
         let limit = concurrency.max(1);
+        let now_ms = FsExecutionStateStore::now_unix_ms;
 
         loop {
             while running.len() < limit {
@@ -578,6 +857,16 @@ impl ForgeEngine {
                         );
                         emit_started_once(&events, task.id, op, &mut started[idx]);
                         emit_finished(&events, task.id, &r, false);
+                        checkpoint_operation_finished(
+                            run_state.as_deref_mut(),
+                            &op.id,
+                            OperationRunStatus::Failed,
+                            0,
+                            r.error.as_deref(),
+                            "pre_spawn_failure",
+                            now_ms(),
+                            true,
+                        )?;
                         results[idx] = Some(r);
                         propagate_skip(
                             idx,
@@ -607,6 +896,16 @@ impl ForgeEngine {
                         );
                         emit_started_once(&events, task.id, op, &mut started[idx]);
                         emit_finished(&events, task.id, &r, false);
+                        checkpoint_operation_finished(
+                            run_state.as_deref_mut(),
+                            &op.id,
+                            OperationRunStatus::Failed,
+                            0,
+                            r.error.as_deref(),
+                            "pre_spawn_failure",
+                            now_ms(),
+                            true,
+                        )?;
                         results[idx] = Some(r);
                         propagate_skip(
                             idx,
@@ -634,6 +933,16 @@ impl ForgeEngine {
                     );
                     emit_started_once(&events, task.id, op, &mut started[idx]);
                     emit_finished(&events, task.id, &r, false);
+                    checkpoint_operation_finished(
+                        run_state.as_deref_mut(),
+                        &op.id,
+                        OperationRunStatus::Failed,
+                        0,
+                        r.error.as_deref(),
+                        "pre_spawn_failure",
+                        now_ms(),
+                        true,
+                    )?;
                     results[idx] = Some(r);
                     propagate_skip(
                         idx,
@@ -657,6 +966,7 @@ impl ForgeEngine {
                 let timeout_ms = op.timeout_ms;
                 let retry = op.retry;
                 emit_started_once(&events, task.id, op, &mut started[idx]);
+                checkpoint_operation_started(run_state.as_deref_mut(), &op.id, now_ms())?;
                 let handle = running.spawn(async move {
                     let result = execute_one(ExecuteRequest {
                         operation_id: &op_id,
@@ -693,12 +1003,22 @@ impl ForgeEngine {
                             op.id.clone(),
                             op.tool.clone(),
                             Duration::ZERO,
-                            reason,
+                            reason.clone(),
                         );
                         // These operations were never scheduled; report a
                         // paired start/finish so observers can track them.
                         emit_started_once(&events, task.id, op, &mut started[i]);
                         emit_finished(&events, task.id, &r, true);
+                        checkpoint_operation_finished(
+                            run_state.as_deref_mut(),
+                            &op.id,
+                            OperationRunStatus::Skipped,
+                            0,
+                            Some(&reason),
+                            "not_executed",
+                            now_ms(),
+                            false,
+                        )?;
                         *slot = Some(r);
                     }
                 }
@@ -715,6 +1035,21 @@ impl ForgeEngine {
                             let success = result.success;
                             if success { outputs.insert(task.operations[idx].id.clone(), result.output.clone()); }
                             emit_finished(&events, task.id, &result, false);
+                            let op_status = if success {
+                                OperationRunStatus::Succeeded
+                            } else {
+                                OperationRunStatus::Failed
+                            };
+                            checkpoint_operation_finished(
+                                run_state.as_deref_mut(),
+                                &task.operations[idx].id,
+                                op_status,
+                                result.attempts,
+                                result.error.as_deref(),
+                                "terminal_result",
+                                now_ms(),
+                                true,
+                            )?;
                             results[idx] = Some(result);
                             if success {
                                 for &dep_idx in &dependents[idx] {
@@ -747,6 +1082,25 @@ impl ForgeEngine {
                                 let msg = if join_error.is_panic() { "tool panicked while executing" } else { "tool task was aborted" };
                                 let r = ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, msg);
                                 emit_finished(&events, task.id, &r, false);
+                                let side_effecting = run_state
+                                    .as_deref()
+                                    .and_then(|ctx| ctx.state.operation(&op.id))
+                                    .is_none_or(|state_op| state_op.side_effecting);
+                                let interrupted_status = if side_effecting {
+                                    OperationRunStatus::Uncertain
+                                } else {
+                                    OperationRunStatus::Interrupted
+                                };
+                                checkpoint_operation_finished(
+                                    run_state.as_deref_mut(),
+                                    &op.id,
+                                    interrupted_status,
+                                    0,
+                                    Some(msg),
+                                    "join_error",
+                                    now_ms(),
+                                    true,
+                                )?;
                                 results[idx] = Some(r);
                                 propagate_skip(
                                     idx,
@@ -778,6 +1132,21 @@ impl ForgeEngine {
                     Ok((_id, (idx, result))) => {
                         if results[idx].is_none() {
                             emit_finished(&events, task.id, &result, false);
+                            let op_status = if result.success {
+                                OperationRunStatus::Succeeded
+                            } else {
+                                OperationRunStatus::Failed
+                            };
+                            checkpoint_operation_finished(
+                                run_state.as_deref_mut(),
+                                &task.operations[idx].id,
+                                op_status,
+                                result.attempts,
+                                result.error.as_deref(),
+                                "terminal_after_abort",
+                                now_ms(),
+                                true,
+                            )?;
                             results[idx] = Some(result);
                         }
                     }
@@ -806,12 +1175,78 @@ impl ForgeEngine {
                                     msg,
                                 );
                                 emit_finished(&events, task.id, &r, false);
+                                let side_effecting = run_state
+                                    .as_deref()
+                                    .and_then(|ctx| ctx.state.operation(&op.id))
+                                    .is_none_or(|state_op| state_op.side_effecting);
+                                let interrupted_status = if side_effecting {
+                                    OperationRunStatus::Uncertain
+                                } else {
+                                    OperationRunStatus::Interrupted
+                                };
+                                checkpoint_operation_finished(
+                                    run_state.as_deref_mut(),
+                                    &op.id,
+                                    interrupted_status,
+                                    0,
+                                    Some(msg),
+                                    "interrupted_before_terminal",
+                                    now_ms(),
+                                    true,
+                                )?;
                                 results[idx] = Some(r);
                             }
                         }
                     }
                 }
             }
+        }
+
+        // A running op at cancellation/deadline has no durable terminal
+        // outcome. Mark it conservatively and never turn it back into Pending.
+        if let Some(ctx) = run_state.as_deref_mut() {
+            let now = now_ms();
+            let running_ids: Vec<String> = ctx
+                .state
+                .operations
+                .iter()
+                .filter(|op| op.status == OperationRunStatus::Running)
+                .map(|op| op.operation_id.clone())
+                .collect();
+            for op_id in running_ids {
+                let side_effecting = ctx
+                    .state
+                    .operation(&op_id)
+                    .is_none_or(|op| op.side_effecting);
+                let status = if side_effecting {
+                    OperationRunStatus::Uncertain
+                } else {
+                    OperationRunStatus::Interrupted
+                };
+                let _ = ctx.state.transition_operation(&op_id, status, now);
+                if let Some(op) = ctx.state.operation_mut(&op_id) {
+                    op.message_kind = Some("interrupted_before_terminal".to_owned());
+                }
+            }
+            let pending_ids: Vec<String> = ctx
+                .state
+                .operations
+                .iter()
+                .filter(|op| op.status == OperationRunStatus::Pending)
+                .map(|op| op.operation_id.clone())
+                .collect();
+            for op_id in pending_ids {
+                let status = if termination == Termination::Cancelled {
+                    OperationRunStatus::Cancelled
+                } else {
+                    OperationRunStatus::Skipped
+                };
+                let _ = ctx.state.transition_operation(&op_id, status, now);
+                if let Some(op) = ctx.state.operation_mut(&op_id) {
+                    op.message_kind = Some("not_started".to_owned());
+                }
+            }
+            ctx.checkpoint(CheckpointKind::OperationFinished)?;
         }
 
         // Fill any unfinished operations.
@@ -827,12 +1262,39 @@ impl ForgeEngine {
                         _ => "not executed: dependency chain did not complete".to_string(),
                     });
                 let op = &task.operations[i];
-                let skipped = reason.contains("skipped");
-                let r = ToolResult::failure(op.id.clone(), op.tool.clone(), Duration::ZERO, reason);
+                let skipped = reason.contains("skipped")
+                    || reason.contains("dependency chain did not complete")
+                    || reason.contains("not executed");
+                let r = ToolResult::failure(
+                    op.id.clone(),
+                    op.tool.clone(),
+                    Duration::ZERO,
+                    reason.clone(),
+                );
                 emit_started_once(&events, task.id, op, &mut started[i]);
                 emit_finished(&events, task.id, &r, skipped);
+                let status = if termination == Termination::Cancelled {
+                    OperationRunStatus::Cancelled
+                } else if skipped {
+                    OperationRunStatus::Skipped
+                } else {
+                    OperationRunStatus::Failed
+                };
+                checkpoint_operation_finished(
+                    run_state.as_deref_mut(),
+                    &op.id,
+                    status,
+                    0,
+                    Some(&reason),
+                    if skipped { "skipped" } else { "not_executed" },
+                    now_ms(),
+                    false,
+                )?;
                 *slot = Some(r);
             }
+        }
+        if let Some(ctx) = run_state {
+            ctx.checkpoint(CheckpointKind::OperationFinished)?;
         }
 
         let results = results
@@ -851,10 +1313,10 @@ impl ForgeEngine {
             })
             .collect();
 
-        crate::scheduler::BatchOutcome {
+        Ok(crate::scheduler::BatchOutcome {
             results,
             termination,
-        }
+        })
     }
 }
 

@@ -159,3 +159,63 @@ a user namespace; or replace the shell tool with purpose-built tools.
   (≤ 256), file size and listing size are all bounded.
 * `write_file` is not atomic and remains subject to TOCTOU race limitations.
 * No dependency audit (`cargo audit`/`cargo deny`) was run in this environment.
+
+## V1.4 — persistence, recovery and replay (local, unreleased)
+
+### What is persisted
+
+Execution state and checkpoints contain task/operation IDs and names, tool names,
+dependency edges, statuses, attempt/timing metadata, and coarse `error_kind` /
+`message_kind` categories. **Tool inputs, tool outputs, credentials, secrets, and
+raw error text are not persisted.** Redaction is structural: those fields do not
+exist in the state/replay types.
+
+`ToolMetadata.notes` and `RecoveryAttempt.message` / operator `reason_kind` are
+free-form metadata supplied by callers. The runtime does not scrub arbitrary
+operator text; callers must not put secrets in those fields.
+
+Filesystem state lives under `<workspace>/.forge/executions/` when
+`--state-store[=true]` is enabled. It is disabled by default. No Unix permission
+hardening is applied to this new V1.4 directory beyond the existing workspace
+constraints; protect the workspace accordingly.
+
+### Recovery guarantees and non-guarantees
+
+* Planning and inspection never execute tools. There is no tool dispatch path
+  from `recovery`, `replay`, `integrity`, or the new CLI commands.
+* Interrupted side-effecting operations are recorded as `Uncertain`, not
+  `Pending`, and require an explicit manual decision. They are never silently
+  retried.
+* Read-only retries require `allow_retry_read_only` and succeeded dependencies;
+  even then the runtime only marks them `RetrySafe` — a caller must drive any
+  later execution through the normal validated task path.
+* `IdempotencyLedger` is process-local and cannot deduplicate across restarts.
+  `IdempotencyClass` is a tool-author declaration, not a runtime proof.
+* Recovery application mutates in-memory state and is not transactional with the
+  store; callers must persist decisions explicitly.
+* **No exactly-once execution, no full crash safety, no automatic unsafe
+  recovery is claimed.** A crash between a side effect and its terminal
+  checkpoint can leave `Uncertain` state; that is reported, not resolved.
+
+### Store integrity
+
+* Writes use temp+sync+rename and advisory per-execution locks. Revision
+  conflicts and stale writes are rejected rather than merged.
+* Checkpoint IDs are immutable; an existing checkpoint cannot be overwritten
+  with different content.
+* Loading/restore/replay validate schema version, execution identity, IDs,
+  dependencies, and lifecycle consistency. Unknown versions are rejected;
+  incompatible state is never silently discarded.
+* Fallback to an older checkpoint is opt-in (`allow_fallback_to_older`). It may
+  roll back progress and never fabricates missing effects.
+* Advisory locks are cooperative: a process that ignores them can still race.
+  Durability of `fsync`/directory sync is filesystem-dependent.
+
+### Operational recommendations
+
+* Treat `.forge/executions` as sensitive operational data and restrict access.
+* Back up state/checkpoints together; do not hand-edit versioned JSON files.
+* Review `RecoveryPlan` output and manually resolve `Uncertain` operations only
+  after checking the real external system.
+* Do not grant side-effecting tools unless needed; undeclared tools are already
+  treated as side-effectful by recovery.

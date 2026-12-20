@@ -126,3 +126,75 @@ A failing tool never hides the results of other tools.
 * **Future LLM front end:** produce a `Task` (JSON) and call `ForgeEngine::run`.
   The engine already validates tool names, inputs and permissions, which is
   exactly what untrusted model output requires.
+
+## V1.4 — persistence, recovery and replay (local, unreleased)
+
+### Layering
+
+```text
+forge-core        vocabulary only (no I/O, no storage types)
+forge-runtime     state / store / recovery / replay / integrity / capabilities
+                  + engine, scheduler, registry, executor (unchanged boundaries)
+forge-tools       concrete tools (unchanged)
+forge-cli         opt-in --state-store + read-only inspection commands
+```
+
+`forge-core` gained one additive error variant (`ForgeError::StateStore`) but has
+no dependency on the store or state model. Storage is a runtime concern and is
+**optional**: an engine without `with_state_store` behaves exactly as in V1.3.
+
+### Execution state and checkpoints
+
+`ExecutionState` is a versioned, redacted snapshot. It contains task metadata,
+operation identity/graph/status/timing, coarse reason/error categories, and a
+monotonic `revision`. Tool inputs, outputs, credentials and raw error text are
+absent from the type itself, so no serializer can leak them.
+
+`ExecutionStateStore` is the storage-agnostic trait. `FsExecutionStateStore`
+stores `<root>/executions/<id>/state.json` and
+`<root>/executions/<id>/checkpoints/<checkpoint-id>.json`. Writes are
+temp-file → `sync_all` → rename under a per-execution advisory lock, with
+optimistic revision checks. Checkpoint IDs are immutable. `save_checkpoint_and_state`
+writes the checkpoint before the state under one lock, so a crash can at worst
+leave state behind a durable checkpoint (never a fabricated state).
+
+`RunStateCtx` tracks both in-memory and last-durable revisions. Conflict checks
+use the durable revision so ordinary unpersisted transitions are not mistaken
+for concurrent writes.
+
+### Recovery safety model
+
+```text
+Succeeded        -> ReuseSucceeded      (durable)
+Failed/Skipped/… -> KeepTerminal        (durable)
+Uncertain        -> RequireManualDecision
+Running          -> RequireManualDecision (side-effecting => Uncertain, else Interrupted)
+Pending/Interrupted -> Skip when deps did not succeed
+                      -> manual unless read-only retry is explicitly enabled
+```
+
+`plan_recovery` is read-only. `apply_recovery_plan` only mutates in-memory state
+and records a `RecoveryAttempt`; it never executes a tool or infers success.
+`resolve_uncertain_manually` is the explicit operator decision point. There is
+no automatic retry of uncertain or side-effecting operations, and no
+exactly-once or full-crash-safety claim.
+
+### Replay and integrity
+
+`ReplayTimeline` is derived only from validated checkpoints. Every field is
+redacted metadata. Malformed/foreign checkpoints are skipped and counted, not
+merged. If no checkpoints are valid but state exists, the timeline is empty by
+design. All replay/inspection commands are read-only.
+
+`verify_execution` reports state validity and checkpoint consistency as data,
+including missing state. `migrate_state_json` accepts only the supported schema
+version and rejects anything else; incompatible state is never silently dropped.
+
+### Capability declarations
+
+`ToolCapabilities` is object-safe and deliberately has no blanket `Tool` impl.
+Registration is explicit (`register_capable`, `register_with_metadata`,
+`register_arc_with_metadata`). Undeclared tools are side-effectful with unknown
+idempotency. `IdempotencyLedger` is a process-local guard, not a durable
+exactly-once mechanism. `ToolMetadata` and `RecoveryAttempt.message` are
+caller-supplied metadata; callers must not place secrets in them.

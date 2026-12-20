@@ -762,3 +762,113 @@ fn invalid_workspace_and_options_are_usage_errors() {
     let out = forge(&["--max-concurrency", "0", "tools"]);
     assert_eq!(code(&out), 2);
 }
+
+#[test]
+fn v14_state_store_is_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let task = write_task(
+        &dir,
+        r#"{
+          "name":"default-no-store",
+          "operations":[{"id":"calc","tool":"calculator","input":{"operation":"add","a":1,"b":2}}]
+        }"#,
+    );
+
+    let out = forge(&["run", &task, "--workspace", &ws, "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!dir.path().join(".forge").join("executions").exists());
+
+    let out = forge(&[
+        "run",
+        &task,
+        "--workspace",
+        &ws,
+        "--state-store=true",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.path().join(".forge").join("executions").exists());
+}
+
+#[test]
+fn v14_inspection_and_recovery_commands_are_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().display().to_string();
+    let task = write_task(
+        &dir,
+        r#"{
+          "name":"stored-run",
+          "operations":[{"id":"calc","tool":"calculator","input":{"operation":"add","a":2,"b":3}}]
+        }"#,
+    );
+    let run = forge(&[
+        "run",
+        &task,
+        "--workspace",
+        &ws,
+        "--state-store=true",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code(&run), 0, "{}", stderr(&run));
+
+    let list = forge(&["executions", "--workspace", &ws, "--format", "json"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+    let ids = json(&list)["executions"].as_array().unwrap().clone();
+    assert_eq!(ids.len(), 1);
+    let id = ids[0].as_str().unwrap();
+
+    let executions_root = dir.path().join(".forge").join("executions");
+    let before: Vec<String> = std::fs::read_dir(&executions_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+
+    let replay = forge(&["execution", id, "--workspace", &ws, "--format", "json"]);
+    assert_eq!(code(&replay), 0, "{}", stderr(&replay));
+    let replay_json = json(&replay);
+    let frames = replay_json["frames"].as_array().unwrap();
+    assert!(!frames.is_empty());
+    assert!(replay_json.get("input").is_none());
+    assert!(replay_json.get("output").is_none());
+
+    let plan = forge(&[
+        "recovery-plan",
+        id,
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+        "--allow-read-only-retry",
+    ]);
+    assert_eq!(code(&plan), 0, "{}", stderr(&plan));
+    assert_eq!(json(&plan)["decisions"].as_array().unwrap().len(), 1);
+
+    let verify = forge(&[
+        "recovery-verify",
+        id,
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code(&verify), 0, "{}", stderr(&verify));
+    let report = json(&verify);
+    assert_eq!(report["state_valid"], true);
+    assert!(report["valid_checkpoint_count"].as_u64().unwrap() > 0);
+
+    let after: Vec<String> = std::fs::read_dir(&executions_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn v14_recovery_plan_rejects_invalid_ids_without_executing() {
+    let out = forge(&["recovery-plan", "not-a-uuid", "--format", "json"]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("invalid execution identifier"));
+}
