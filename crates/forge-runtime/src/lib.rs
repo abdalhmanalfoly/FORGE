@@ -17,19 +17,45 @@
 //! The engine never mentions a concrete tool. Tools arrive through
 //! [`ToolRegistry::register`].
 
+pub mod capabilities;
 pub mod engine;
 pub mod events;
 pub mod executor;
 pub mod history;
+pub mod integrity;
+pub mod recovery;
 pub mod refs;
 pub mod registry;
+pub mod replay;
 pub mod scheduler;
+pub mod state;
+pub mod store;
 
+pub use capabilities::{
+    IdempotencyClass, IdempotencyDecision, IdempotencyKey, IdempotencyLedger, ToolCapabilities,
+    ToolMetadata,
+};
 pub use engine::{EngineConfig, ForgeEngine};
 pub use events::ProgressEvent;
 pub use history::{HistoryError, HistoryRecord, HistoryStore, HistoryTask};
+pub use integrity::{
+    IntegrityIssue, IntegrityReport, MigrationError, migrate_state_json, verify_execution,
+};
+pub use recovery::{
+    RecoveryAction, RecoveryDecision, RecoveryError, RecoveryOptions, RecoveryPlan, plan_recovery,
+    recovery_summary_json, recovery_summary_text,
+};
 pub use registry::ToolRegistry;
+pub use replay::{
+    ReplayError, ReplayFrame, ReplayOperation, ReplaySummary, ReplayTimeline, build_timeline,
+    find_frame, render_timeline_text, summarize_timeline, timeline_json,
+};
 pub use scheduler::{BatchOutcome, ExecutionPolicy, Job, Scheduler, Termination};
+pub use state::{EXECUTION_STATE_VERSION, ExecutionLifecycle, ExecutionState, OperationRunStatus};
+pub use store::{
+    CheckpointKind, CheckpointRecord, CheckpointRestoreOptions, ExecutionStateStore,
+    FsExecutionStateStore, RestoredCheckpoint, StoreError,
+};
 // Re-exported so callers can create and pass cancellation tokens without
 // adding `tokio-util` to their own manifest.
 pub use tokio_util::sync::CancellationToken;

@@ -166,6 +166,15 @@ pub enum ForgeError {
     /// The task failed pre-flight validation; nothing was executed.
     #[error("task rejected before execution: {}", join_issues(.0))]
     Rejected(Vec<ForgeError>),
+
+    /// Persistent execution state/checkpoint storage failed.
+    #[error("execution state store error while {context}: {message}")]
+    StateStore {
+        /// What the runtime was doing.
+        context: String,
+        /// Store error message (metadata only).
+        message: String,
+    },
 }
 
 fn join_permissions(permissions: &[Permission]) -> String {

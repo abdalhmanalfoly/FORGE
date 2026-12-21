@@ -1,6 +1,6 @@
-# FORGE MINI Roadmap (V1.1 -> V1.3)
+# FORGE MINI Roadmap (V1.1 -> V1.4)
 
-Status date: 2026-12-18  
+Status date: 2026-12-20  
 Baseline: V1.0 was audited on `main` (`ea32303`). A Rust toolchain is available in this environment (`C:\Users\A1\.cargo\bin`), so fmt/clippy/tests are runnable and are required as release evidence.
 
 ## Release strategy
@@ -69,6 +69,34 @@ Baseline: V1.0 was audited on `main` (`ea32303`). A Rust toolchain is available 
 - Schema output matches actual validation and is machine-readable
 - Docs updated with exact guarantees/limitations
 
+## V1.4 — Execution Replay, Recovery & Runtime Extensibility (local, unreleased)
+
+**Goal:** Add optional crash-recovery state, read-only replay/inspection, and explicit
+tool capability metadata without changing V1.0–V1.3 behavior or crate boundaries.
+
+### Scope
+- Versioned, storage-agnostic execution state with no inputs/outputs/secrets/raw errors
+- Optional filesystem checkpoint store: atomic writes, advisory locks, revision checks, immutable checkpoints
+- Engine checkpoints on all success/failure/skip/panic/cancel/deadline paths
+- Conservative recovery planning; `Uncertain` outcomes require explicit manual decision
+- Read-only replay timeline and CLI inspection/recovery-plan/integrity commands
+- Explicit tool capability metadata and idempotency ledger; conservative defaults
+- State integrity checks and narrow, explicit version validation
+
+### Exit gate (passed locally)
+- `cargo fmt --all --check` PASS
+- `cargo clippy --workspace --all-targets -- -D warnings` PASS (0 warnings)
+- `cargo test --workspace` PASS — 196 tests (150 V1.3 baseline + 46 new)
+- All V1.0–V1.3 tests and task JSON compatibility preserved
+- No tool execution in replay/recovery/inspection paths
+- No automatic retry of uncertain/side-effecting operations
+- `docs/releases/V1.4.md` created with evidence and explicit limitations
+
+### Deliberately out of scope
+- Push, PR, merge, tag, GitHub Release, V1.5
+- Exactly-once execution, full crash safety, automatic unsafe recovery
+- Forward migration to unknown future schema versions
+
 ## Cross-cutting rules (all releases)
 
 - Keep `unsafe_code = "forbid"`.
@@ -80,4 +108,6 @@ Baseline: V1.0 was audited on `main` (`ea32303`). A Rust toolchain is available 
 
 ## Status (current)
 
-No toolchain blocker in this environment (cargo/rustc/rustfmt available under `C:\Users\A1\.cargo\bin`). V1.3 gate evidence, docs, PR self-review, owner merges, tag, and GitHub Release are complete. No V1.4 work was started.
+No toolchain blocker in this environment (cargo/rustc/rustfmt available under `C:\Users\A1\.cargo\bin`). V1.3 gate evidence, docs, PR self-review, owner merges, tag, and GitHub Release are complete (`v1.3`, `8fc053c`, 150 tests).
+
+V1.4 is implemented and fully verified locally on `feature/forge-v1.4` (196 tests, fmt/clippy clean). It is **not pushed, not PR'd, not merged, and not published**. The next steps are owner-controlled: push the branch, open a reviewed PR, merge, then publish a tag/release. No V1.5 work was started.

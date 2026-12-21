@@ -13,7 +13,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
 
-**Current release: v1.3.** The published crate version remains `0.1.0`; `forge version` reports that crate version and the host platform.
+**Current published release: v1.3.** The published crate version remains `0.1.0`; `forge version` reports that crate version and the host platform.
+
+**Local development:** V1.4 (optional execution persistence, conservative recovery, read-only replay/inspection and tool capability metadata) is implemented and verified on the local `feature/forge-v1.4` branch. It is **not pushed, PR'd, merged or published**; see [docs/releases/V1.4.md](docs/releases/V1.4.md) for evidence and limitations.
 
 FORGE (the FORGE MINI runtime) is a Rust runtime that executes tools for AI agents in a structured and relatively safe way.
 
@@ -497,6 +499,17 @@ Verified in this environment (2026-12-18, `PATH=/c/Users/A1/.cargo/bin:$PATH`):
 - `cargo bench -p forge-runtime`: completed; I/O-bound concurrency scaled to the
   configured limit, and no-op overhead was about 9-26 us/op depending on mode/limit
 - No dependency audit (`cargo audit` / `cargo deny`) was run
+
+Local V1.4 verification (2026-12-20, `feature/forge-v1.4`, not published):
+
+- `cargo fmt --all --check`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+- `cargo test --workspace`: **PASS** — forge-cli 28, forge-core 24,
+  forge-runtime 108 (55 lib + 53 engine), forge-tools 36, doc-tests 0;
+  196 tests total (150 published V1.3 baseline + 46 new), 0 failed
+- V1.4 adds opt-in `--state-store[=BOOL]` and the read-only `executions`,
+  `execution`, `recovery-plan` and `recovery-verify` commands. Recovery never
+  executes tools and never automatically retries uncertain side effects.
 
 See [docs/RELEASE_STATUS.md](docs/RELEASE_STATUS.md) for release-by-release evidence.
 

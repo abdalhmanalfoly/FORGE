@@ -11,15 +11,20 @@
 //!   stops scheduling, drops running tool futures (which kills child
 //!   processes) and reports the task as `cancelled`.
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forge_core::{ForgeError, Permission, PermissionSet, Task, TaskStatus, ToolError};
 use forge_runtime::{
-    CancellationToken, EngineConfig, ForgeEngine, HistoryError, HistoryRecord, HistoryStore,
-    ProgressEvent, ToolRegistry,
+    CancellationToken, EngineConfig, ExecutionStateStore, ForgeEngine, FsExecutionStateStore,
+    HistoryError, HistoryRecord, HistoryStore, IntegrityReport, ProgressEvent, RecoveryError,
+    RecoveryOptions, RecoveryPlan, ReplayError, ReplayTimeline, StoreError, ToolRegistry,
+    build_timeline, find_frame, plan_recovery, recovery_summary_json, recovery_summary_text,
+    render_timeline_text, timeline_json, verify_execution,
 };
 use forge_tools::{
     CalculatorTool, ListFilesTool, ReadFileTool, ShellPolicy, ShellTool, Workspace, WriteFileTool,
@@ -51,6 +56,18 @@ pub enum CliError {
 
     #[error("cannot access execution history: {0}")]
     History(#[from] HistoryError),
+
+    #[error("cannot access execution state store: {0}")]
+    StateStore(#[from] StoreError),
+
+    #[error("cannot inspect execution replay: {0}")]
+    Replay(#[from] ReplayError),
+
+    #[error("cannot plan recovery: {0}")]
+    Recovery(#[from] RecoveryError),
+
+    #[error("invalid execution identifier '{0}'")]
+    InvalidExecutionId(String),
 }
 
 /// FORGE MINI: a small local runtime that executes tools for AI agents.
@@ -107,6 +124,19 @@ pub struct GlobalOpts {
     )]
     pub progress: Option<bool>,
 
+    /// Persist optional execution state/checkpoints under <workspace>/.forge.
+    /// Disabled by default; enabling it never executes tools on recovery.
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        default_value_t = false
+    )]
+    pub state_store: bool,
+
     /// Increase log verbosity on stderr (-v info, -vv debug, -vvv trace).
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
@@ -152,6 +182,33 @@ pub enum Command {
         /// Full history record ID or unique prefix
         id: String,
     },
+    /// List executions with persisted state (read-only)
+    Executions {
+        /// Maximum number of executions to show (newest path order last)
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Inspect a persisted execution timeline without executing tools
+    Execution {
+        /// Execution UUID
+        id: String,
+        /// Show only one checkpoint frame by UUID
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
+    /// Build a conservative recovery plan (read-only; never executes tools)
+    RecoveryPlan {
+        /// Execution UUID
+        id: String,
+        /// Allow planning safe retries for read-only interrupted/pending ops
+        #[arg(long)]
+        allow_read_only_retry: bool,
+    },
+    /// Verify integrity of persisted state and checkpoints (read-only)
+    RecoveryVerify {
+        /// Execution UUID
+        id: String,
+    },
     /// Show version information
     Version,
 }
@@ -174,16 +231,22 @@ pub fn build_engine(opts: &GlobalOpts) -> Result<ForgeEngine, CliError> {
     registry.register(CalculatorTool)?;
     registry.register(ListFilesTool::new(workspace.clone()))?;
     registry.register(ReadFileTool::new(workspace.clone()))?;
-    registry.register(WriteFileTool::new(workspace))?;
+    registry.register(WriteFileTool::new(workspace.clone()))?;
     registry.register(ShellTool::new(shell_policy))?;
 
-    Ok(ForgeEngine::new(
+    let engine = ForgeEngine::new(
         registry,
         EngineConfig {
             permissions,
             max_concurrency: usize::from(opts.max_concurrency),
         },
-    ))
+    );
+    if opts.state_store {
+        let store = FsExecutionStateStore::new(workspace.root().join(".forge"));
+        Ok(engine.with_state_store(Arc::new(store)))
+    } else {
+        Ok(engine)
+    }
 }
 
 /// Runs the selected command and returns the process exit code.
@@ -197,6 +260,13 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         }
         Command::History { limit } => cmd_history(opts, *limit),
         Command::Replay { id } => cmd_replay(opts, id),
+        Command::Executions { limit } => cmd_executions(opts, *limit),
+        Command::Execution { id, checkpoint } => cmd_execution(opts, id, checkpoint.as_deref()),
+        Command::RecoveryPlan {
+            id,
+            allow_read_only_retry,
+        } => cmd_recovery_plan(opts, id, *allow_read_only_retry),
+        Command::RecoveryVerify { id } => cmd_recovery_verify(opts, id),
         Command::Version => cmd_version(opts),
     }
 }
@@ -308,6 +378,125 @@ fn cmd_inspect(
 fn history_store(opts: &GlobalOpts) -> Result<HistoryStore, CliError> {
     let workspace = Workspace::new(&opts.workspace).map_err(CliError::Workspace)?;
     Ok(HistoryStore::new(workspace.root()))
+}
+
+/// V1.4 execution state lives alongside history under `<workspace>/.forge`.
+fn state_store(opts: &GlobalOpts) -> Result<FsExecutionStateStore, CliError> {
+    let workspace = Workspace::new(&opts.workspace).map_err(CliError::Workspace)?;
+    Ok(FsExecutionStateStore::new(workspace.root().join(".forge")))
+}
+
+fn parse_execution_id(id: &str) -> Result<uuid::Uuid, CliError> {
+    id.parse::<uuid::Uuid>()
+        .map_err(|_| CliError::InvalidExecutionId(id.to_owned()))
+}
+
+fn cmd_executions(opts: &GlobalOpts, limit: usize) -> Result<ExitCode, CliError> {
+    let store = state_store(opts)?;
+    let mut ids = store.list_execution_ids()?;
+    if limit < ids.len() {
+        let skip = ids.len() - limit;
+        ids.drain(..skip);
+    }
+    let text = match opts.format {
+        OutputFormat::Text => {
+            if ids.is_empty() {
+                "No persisted executions yet.".to_owned()
+            } else {
+                let mut out = String::from("PERSISTED EXECUTIONS\n");
+                for id in &ids {
+                    let _ = writeln!(out, "{id}");
+                }
+                out
+            }
+        }
+        OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+            "executions": ids,
+        }))?,
+    };
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_execution(
+    opts: &GlobalOpts,
+    id: &str,
+    checkpoint: Option<&str>,
+) -> Result<ExitCode, CliError> {
+    let store = state_store(opts)?;
+    let execution_id = parse_execution_id(id)?;
+    let mut timeline: ReplayTimeline = build_timeline(&store, execution_id)?;
+
+    if let Some(checkpoint) = checkpoint {
+        let checkpoint_id = parse_execution_id(checkpoint)?;
+        let Some(frame) = find_frame(&timeline, checkpoint_id).cloned() else {
+            let text = match opts.format {
+                OutputFormat::Text => format!("No checkpoint '{checkpoint}' for '{id}'."),
+                OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+                    "found": false,
+                    "execution_id": execution_id,
+                    "checkpoint_id": checkpoint_id,
+                }))?,
+            };
+            print(&text)?;
+            return Ok(ExitCode::from(1));
+        };
+        timeline.frames = vec![frame];
+    }
+
+    let text = match opts.format {
+        OutputFormat::Text => render_timeline_text(&timeline),
+        OutputFormat::Json => serde_json::to_string_pretty(&timeline_json(&timeline))?,
+    };
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_recovery_plan(
+    opts: &GlobalOpts,
+    id: &str,
+    allow_read_only_retry: bool,
+) -> Result<ExitCode, CliError> {
+    let store = state_store(opts)?;
+    let execution_id = parse_execution_id(id)?;
+    let state = store.load_state(execution_id)?;
+    let options = RecoveryOptions {
+        allow_retry_read_only: allow_read_only_retry,
+        ..RecoveryOptions::default()
+    };
+    let plan: RecoveryPlan = plan_recovery(&state, &options)?;
+    let text = match opts.format {
+        OutputFormat::Text => recovery_summary_text(&plan),
+        OutputFormat::Json => serde_json::to_string_pretty(&recovery_summary_json(&plan))?,
+    };
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_recovery_verify(opts: &GlobalOpts, id: &str) -> Result<ExitCode, CliError> {
+    let store = state_store(opts)?;
+    let execution_id = parse_execution_id(id)?;
+    let report: IntegrityReport = verify_execution(&store, execution_id)?;
+    let text = match opts.format {
+        OutputFormat::Text => {
+            let mut out = format!("Execution integrity: {execution_id}\n");
+            let _ = writeln!(out, "  state valid: {}", report.state_valid);
+            let _ = writeln!(out, "  checkpoints: {}", report.checkpoint_count);
+            let _ = writeln!(
+                out,
+                "  valid checkpoints: {}",
+                report.valid_checkpoint_count
+            );
+            let _ = writeln!(out, "  issues: {}", report.issues.len());
+            for issue in &report.issues {
+                let _ = writeln!(out, "    - {} ({})", issue.kind, issue.detail);
+            }
+            out
+        }
+        OutputFormat::Json => serde_json::to_string_pretty(&report)?,
+    };
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_history(opts: &GlobalOpts, limit: usize) -> Result<ExitCode, CliError> {

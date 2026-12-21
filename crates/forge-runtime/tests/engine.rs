@@ -13,10 +13,14 @@ use forge_core::{
     ExecutionMode, ForgeError, Operation, Permission, PermissionSet, Task, TaskStatus, ToolError,
     TypedTool,
 };
-use forge_runtime::{CancellationToken, EngineConfig, ForgeEngine, ToolRegistry, executor};
+use forge_runtime::{
+    CancellationToken, CheckpointKind, EngineConfig, ExecutionLifecycle, ExecutionStateStore,
+    ForgeEngine, FsExecutionStateStore, OperationRunStatus, ToolRegistry, executor,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Test tools
@@ -1570,4 +1574,101 @@ async fn no_ready_operations_due_to_invalid_effective_graph_reports_clearly() {
         other => panic!("expected rejection, got {other:?}"),
     }
     assert_eq!(task.status, TaskStatus::Failed);
+}
+
+// ---------------------------------------------------------------------------
+// FORGE-027/028: optional checkpoint persistence
+// ---------------------------------------------------------------------------
+
+fn temp_state_root(test: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "forge-v14-{test}-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn state_store_records_checkpoints_without_sensitive_data() {
+    let root = temp_state_root("checkpoints");
+    let store = FsExecutionStateStore::new(&root);
+    let (base, _) = engine(2);
+    let engine = base.with_state_store(Arc::new(store.clone()));
+
+    let mut task = Task::from_json(
+        r#"{
+          "name":"stored","mode":"concurrent","timeout_ms":5000,
+          "operations":[
+            {"id":"bad","tool":"fail","input":{"SUPER_SECRET":"do-not-persist"}},
+            {"id":"sleep","tool":"sleep","input":{"millis":1}}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+
+    let states = store.list_states().unwrap();
+    assert_eq!(states.len(), 1);
+    let state = &states[0];
+    assert_eq!(state.lifecycle, ExecutionLifecycle::Failed);
+    assert_eq!(
+        state.operation("bad").unwrap().status,
+        OperationRunStatus::Failed
+    );
+    assert_eq!(
+        state.operation("sleep").unwrap().status,
+        OperationRunStatus::Succeeded
+    );
+
+    let checkpoints = store.list_checkpoints(state.execution_id).unwrap();
+    let kinds: Vec<CheckpointKind> = checkpoints.iter().map(|cp| cp.kind).collect();
+    assert!(kinds.contains(&CheckpointKind::ExecutionStart));
+    assert!(kinds.contains(&CheckpointKind::OperationStarted));
+    assert!(kinds.contains(&CheckpointKind::OperationFinished));
+    assert!(kinds.contains(&CheckpointKind::ExecutionTerminal));
+
+    let persisted = serde_json::to_string(&checkpoints).unwrap();
+    assert!(!persisted.contains("SUPER_SECRET"), "{persisted}");
+    assert!(!persisted.contains("do-not-persist"), "{persisted}");
+    assert!(!persisted.contains("deliberate failure"), "{persisted}");
+    assert!(!persisted.contains("\"input\""), "{persisted}");
+    assert!(!persisted.contains("\"output\""), "{persisted}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn state_store_marks_panicked_side_effecting_operation_uncertain() {
+    let root = temp_state_root("panic");
+    let store = FsExecutionStateStore::new(&root);
+    let (base, _) = engine(1);
+    let engine = base.with_state_store(Arc::new(store.clone()));
+
+    let mut task = Task::from_json(
+        r#"{
+          "name":"panic","mode":"sequential","timeout_ms":5000,
+          "operations":[{"id":"boom","tool":"panic","input":{"secret":"never-store"}}]
+        }"#,
+    )
+    .unwrap();
+
+    let report = engine.run(&mut task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+
+    let state = store.list_states().unwrap().remove(0);
+    assert_eq!(state.lifecycle, ExecutionLifecycle::Failed);
+    assert_eq!(
+        state.operation("boom").unwrap().status,
+        OperationRunStatus::Uncertain
+    );
+
+    let persisted = serde_json::to_string(&state).unwrap();
+    assert!(!persisted.contains("never-store"), "{persisted}");
+    assert!(!persisted.contains("deliberate panic"), "{persisted}");
+
+    std::fs::remove_dir_all(root).unwrap();
 }
