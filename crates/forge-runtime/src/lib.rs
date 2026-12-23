@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
+pub mod coordinator;
 pub mod engine;
 pub mod events;
 pub mod executor;
@@ -38,6 +39,10 @@ pub use agent_registry::{AgentRegistry, AgentRegistryError};
 pub use capabilities::{
     IdempotencyClass, IdempotencyDecision, IdempotencyKey, IdempotencyLedger, ToolCapabilities,
     ToolMetadata,
+};
+pub use coordinator::{
+    CoordinationReport, CoordinationTerminalState, CoordinatorError, SequentialCoordinator,
+    StepExecutionRecord, TransitionRecord,
 };
 pub use engine::{EngineConfig, ForgeEngine};
 pub use events::ProgressEvent;
