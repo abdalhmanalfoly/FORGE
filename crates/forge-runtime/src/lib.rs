@@ -33,6 +33,7 @@ pub mod replay;
 pub mod scheduler;
 pub mod state;
 pub mod store;
+pub mod tool_gate;
 
 pub use agent::{Agent, AgentError, AgentFuture, AgentStepInput, AgentStepResult, AgentStepStatus};
 pub use agent_registry::{AgentRegistry, AgentRegistryError};
@@ -64,6 +65,9 @@ pub use state::{EXECUTION_STATE_VERSION, ExecutionLifecycle, ExecutionState, Ope
 pub use store::{
     CheckpointKind, CheckpointRecord, CheckpointRestoreOptions, ExecutionStateStore,
     FsExecutionStateStore, RestoredCheckpoint, StoreError,
+};
+pub use tool_gate::{
+    ToolAccessDecision, ToolAccessDecisionKind, ToolConstraints, evaluate_tool_access,
 };
 // Re-exported so callers can create and pass cancellation tokens without
 // adding `tokio-util` to their own manifest.
