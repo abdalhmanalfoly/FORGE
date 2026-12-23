@@ -17,6 +17,8 @@
 //! The engine never mentions a concrete tool. Tools arrive through
 //! [`ToolRegistry::register`].
 
+pub mod agent;
+pub mod agent_registry;
 pub mod capabilities;
 pub mod engine;
 pub mod events;
@@ -31,6 +33,8 @@ pub mod scheduler;
 pub mod state;
 pub mod store;
 
+pub use agent::{Agent, AgentError, AgentFuture, AgentStepInput, AgentStepResult, AgentStepStatus};
+pub use agent_registry::{AgentRegistry, AgentRegistryError};
 pub use capabilities::{
     IdempotencyClass, IdempotencyDecision, IdempotencyKey, IdempotencyLedger, ToolCapabilities,
     ToolMetadata,
