@@ -18,8 +18,10 @@
 //! | [`validation`]  | Structured domain validation errors                     |
 
 pub mod agent;
+pub mod context;
 pub mod coordination;
 pub mod error;
+pub mod message;
 pub mod permissions;
 pub mod result;
 pub mod task;
@@ -29,8 +31,18 @@ pub mod validation;
 pub mod workflow;
 
 pub use agent::{AgentCapability, AgentId, AgentRole, AgentSpec};
+pub use context::{
+    CONTEXT_SCHEMA_VERSION, ContextPatch, ContextPatchOp, MAX_CONTEXT_BYTES, MAX_CONTEXT_ENTRIES,
+    MAX_CONTEXT_KEY_BYTES, MAX_CONTEXT_VALUE_BYTES, MAX_PATCH_OPS, SessionContext,
+    validate_message_sequence,
+};
 pub use coordination::{CoordinationBudget, CoordinationMode, SessionId, SessionSpec};
 pub use error::{ForgeError, ToolError};
+pub use message::{
+    COORDINATION_SCHEMA_VERSION, MAX_CONTENT_HASH_BYTES, MAX_MESSAGE_BYTES,
+    MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_TEXT_BYTES, MAX_MESSAGES_PER_SESSION,
+    MessageDeliveryState, MessageEnvelope, MessageId, MessageKind, MessageRecord, RedactedPayload,
+};
 pub use permissions::{Permission, PermissionSet};
 pub use result::{ExecutionReport, ExecutionSummary, ToolResult};
 pub use task::{ExecutionMode, Operation, RetryPolicy, Task, TaskStatus};
