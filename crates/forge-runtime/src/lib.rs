@@ -21,6 +21,7 @@ pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
 pub mod coordination_state;
+pub mod coordination_store;
 pub mod coordinator;
 pub mod engine;
 pub mod events;
@@ -46,6 +47,10 @@ pub use capabilities::{
 pub use coordination_state::{
     COORDINATION_STATE_VERSION, CoordinationAgentState, CoordinationMessageState,
     CoordinationState, CoordinationStateError, CoordinationStateStore, CoordinationStateStoreError,
+};
+pub use coordination_store::{
+    CoordinationCheckpointKind, CoordinationCheckpointRecord, CoordinationCheckpointRestoreOptions,
+    CoordinationCheckpointStore, FsCoordinationStateStore, RestoredCoordinationCheckpoint,
 };
 pub use coordinator::{
     CoordinationReport, CoordinationTerminalState, CoordinatorError, SequentialCoordinator,

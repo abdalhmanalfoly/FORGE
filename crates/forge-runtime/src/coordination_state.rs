@@ -347,6 +347,11 @@ pub enum CoordinationStateStoreError {
     State(#[from] CoordinationStateError),
     #[error("coordination state not found: {coordination_id}")]
     NotFound { coordination_id: Uuid },
+    #[error("checkpoint not found: coordination={coordination_id} checkpoint={checkpoint_id}")]
+    CheckpointNotFound {
+        coordination_id: Uuid,
+        checkpoint_id: Uuid,
+    },
     #[error(
         "revision conflict for coordination {coordination_id}: expected {expected}, found {found}"
     )]
