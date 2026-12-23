@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
+pub mod coordination_linkage;
 pub mod coordination_state;
 pub mod coordination_store;
 pub mod coordinator;
@@ -43,6 +44,10 @@ pub use agent_registry::{AgentRegistry, AgentRegistryError};
 pub use capabilities::{
     IdempotencyClass, IdempotencyDecision, IdempotencyKey, IdempotencyLedger, ToolCapabilities,
     ToolMetadata,
+};
+pub use coordination_linkage::{
+    ChildDispatchState, ChildExecutionLinkRecord, ChildExecutionStatusRef,
+    CrossStoreLinkageProtocol, LINK_SCHEMA_VERSION, LinkageError, LinkageOutcome,
 };
 pub use coordination_state::{
     COORDINATION_STATE_VERSION, CoordinationAgentState, CoordinationMessageState,
