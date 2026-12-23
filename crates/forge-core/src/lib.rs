@@ -21,6 +21,7 @@ pub mod agent;
 pub mod context;
 pub mod coordination;
 pub mod error;
+pub mod lifecycle;
 pub mod message;
 pub mod permissions;
 pub mod result;
@@ -38,6 +39,10 @@ pub use context::{
 };
 pub use coordination::{CoordinationBudget, CoordinationMode, SessionId, SessionSpec};
 pub use error::{ForgeError, ToolError};
+pub use lifecycle::{
+    AgentLifecycle, LifecycleResult, LifecycleTransitionError, SessionLifecycle, TeamLifecycle,
+    WorkflowLifecycle, can_transition_message, transition_message, validate_message_transition,
+};
 pub use message::{
     COORDINATION_SCHEMA_VERSION, MAX_CONTENT_HASH_BYTES, MAX_MESSAGE_BYTES,
     MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_TEXT_BYTES, MAX_MESSAGES_PER_SESSION,
