@@ -28,6 +28,7 @@ pub mod engine;
 pub mod events;
 pub mod executor;
 pub mod history;
+pub mod hitl;
 pub mod integrity;
 pub mod message_delivery;
 pub mod recovery;
@@ -64,6 +65,11 @@ pub use coordinator::{
 pub use engine::{EngineConfig, ForgeEngine};
 pub use events::ProgressEvent;
 pub use history::{HistoryError, HistoryRecord, HistoryStore, HistoryTask};
+pub use hitl::{
+    APPROVAL_SCHEMA_VERSION, ApprovalDecisionKind, ApprovalRequestRecord, ApprovalRequestStatus,
+    HitlDecisionOutcome, HitlError, HitlProtocol, HitlResumeOutcome, HitlSuspendOutcome,
+    guard_dispatch_eligibility, inspect_execution_store, resume_with_execution_store,
+};
 pub use integrity::{
     IntegrityIssue, IntegrityReport, MigrationError, migrate_state_json, verify_execution,
 };
