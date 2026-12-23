@@ -26,6 +26,7 @@ pub mod events;
 pub mod executor;
 pub mod history;
 pub mod integrity;
+pub mod message_delivery;
 pub mod recovery;
 pub mod refs;
 pub mod registry;

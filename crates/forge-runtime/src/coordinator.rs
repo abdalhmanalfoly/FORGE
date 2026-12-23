@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentError, AgentStepInput, AgentStepResult, AgentStepStatus};
 use crate::agent_registry::{AgentRegistry, AgentRegistryError};
+use crate::message_delivery::MessageDeliveryTracker;
 
 #[derive(Debug, Error)]
 pub enum CoordinatorError {
@@ -202,6 +203,8 @@ impl<'a> SequentialCoordinator<'a> {
         for member in &team.members {
             agent_states.insert(member.agent_id.as_str().to_owned(), AgentLifecycle::Ready);
         }
+        let mut inboxes: BTreeMap<String, Vec<forge_core::MessageEnvelope>> = BTreeMap::new();
+        let mut delivery = MessageDeliveryTracker::new();
         let mut progress_made = false;
 
         for step_id in &order {
@@ -367,7 +370,7 @@ impl<'a> SequentialCoordinator<'a> {
                 goal: goal.clone(),
                 input: None,
                 context_entries: Vec::new(),
-                inbox: Vec::new(),
+                inbox: inboxes.get(&agent_key).cloned().unwrap_or_default(),
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -450,7 +453,54 @@ impl<'a> SequentialCoordinator<'a> {
                             messages_emitted,
                         );
                     }
-                    messages_emitted += msg_count;
+
+                    // explicit message delivery state machine (no silent drops)
+                    let delivery_outcome = delivery.deliver_result_messages(
+                        &session.id,
+                        &agent_id,
+                        &result.messages,
+                        team,
+                        &agent_states,
+                        &mut inboxes,
+                    );
+                    for t in &delivery_outcome.transitions {
+                        let from = t
+                            .from
+                            .map(|s| format!("{s:?}"))
+                            .unwrap_or_else(|| "None".into());
+                        transitions.push(TransitionRecord {
+                            entity: format!("message:{}", t.message_id),
+                            from,
+                            to: format!("{:?}", t.to),
+                        });
+                    }
+                    if delivery_outcome.failed {
+                        mark_agent_ready(&mut transitions, &mut agent_states, &agent_key);
+                        session_state = transition_session(
+                            &mut transitions,
+                            session_state,
+                            SessionLifecycle::Failed,
+                        );
+                        workflow_state = transition_workflow(
+                            &mut transitions,
+                            workflow_state,
+                            WorkflowLifecycle::Failed,
+                        );
+                        return finish(
+                            session_state,
+                            workflow_state,
+                            CoordinationTerminalState::Failed,
+                            delivery_outcome
+                                .error
+                                .or(Some("message delivery failed".into())),
+                            transitions,
+                            step_records,
+                            steps_executed,
+                            messages_emitted,
+                        );
+                    }
+
+                    messages_emitted += delivery_outcome.processed.len() as u32;
                     steps_executed += 1;
                     progress_made = true;
                     let status = result.status.clone();
@@ -460,7 +510,7 @@ impl<'a> SequentialCoordinator<'a> {
                         status: status.clone(),
                         output: result.output.clone(),
                         error_kind: result.error_kind.clone(),
-                        messages_emitted: result.messages.len(),
+                        messages_emitted: delivery_outcome.processed.len(),
                     });
                     mark_agent_ready(&mut transitions, &mut agent_states, &agent_key);
                     match status {
