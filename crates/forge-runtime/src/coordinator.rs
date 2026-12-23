@@ -16,7 +16,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentError, AgentStepInput, AgentStepResult, AgentStepStatus};
 use crate::agent_registry::{AgentRegistry, AgentRegistryError};
+use crate::coordination_state::{
+    CoordinationAgentState, CoordinationState, CoordinationStateStoreError,
+};
+use crate::coordination_store::{
+    CoordinationCheckpointKind, CoordinationCheckpointRecord, CoordinationCheckpointStore,
+    FsCoordinationStateStore,
+};
 use crate::message_delivery::MessageDeliveryTracker;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum CoordinatorError {
@@ -40,6 +48,10 @@ pub enum CoordinatorError {
     Cancelled,
     #[error("no step progress (deadlock): {0}")]
     Deadlock(String),
+    #[error("checkpoint store error: {0}")]
+    Checkpoint(#[from] CoordinationStateStoreError),
+    #[error("coordination state error: {0}")]
+    State(#[from] crate::coordination_state::CoordinationStateError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,11 +107,93 @@ pub struct CoordinationReport {
 
 pub struct SequentialCoordinator<'a> {
     registry: &'a AgentRegistry,
+    checkpoint_store: Option<&'a dyn CoordinationCheckpointStore>,
 }
 
 impl<'a> SequentialCoordinator<'a> {
     pub fn new(registry: &'a AgentRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            checkpoint_store: None,
+        }
+    }
+
+    /// Opt-in checkpointing (FORGE-048). No behavior change when not set.
+    pub fn with_checkpoint_store(mut self, store: &'a dyn CoordinationCheckpointStore) -> Self {
+        self.checkpoint_store = Some(store);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checkpoint(
+        &self,
+        coordination_id: Uuid,
+        kind: CoordinationCheckpointKind,
+        session: &SessionSpec,
+        team: &TeamSpec,
+        workflow: &WorkflowSpec,
+        session_state: SessionLifecycle,
+        workflow_state: WorkflowLifecycle,
+        agent_states: &BTreeMap<String, AgentLifecycle>,
+        delivery: &MessageDeliveryTracker,
+        last_revision: &mut u64,
+        terminal_state: Option<CoordinationTerminalState>,
+        error: Option<&str>,
+    ) -> Result<(), CoordinatorError> {
+        let Some(store) = self.checkpoint_store else {
+            return Ok(());
+        };
+        let mut ctx = forge_core::SessionContext::new(session.id.clone());
+        // Redacted metadata only (no raw tool I/O/secrets/errors).
+        let _ = ctx
+            .entries
+            .insert("mode".into(), format!("{:?}", session.mode));
+        let _ = ctx
+            .entries
+            .insert("session_lifecycle".into(), format!("{session_state:?}"));
+        let _ = ctx
+            .entries
+            .insert("workflow_lifecycle".into(), format!("{workflow_state:?}"));
+        if let Some(t) = terminal_state {
+            let _ = ctx.entries.insert("terminal".into(), format!("{t:?}"));
+        }
+        if let Some(e) = error {
+            let _ = ctx
+                .entries
+                .insert("error_kind".into(), e.chars().take(120).collect::<String>());
+        }
+        let now = FsCoordinationStateStore::now_unix_ms();
+        let mut state = CoordinationState::new(
+            coordination_id,
+            session.id.clone(),
+            team.id.clone(),
+            workflow.id.clone(),
+            ctx,
+            now,
+        )?;
+        state.session_lifecycle = session_state;
+        state.workflow_lifecycle = workflow_state;
+        for (k, v) in agent_states {
+            if let Ok(agent_id) = forge_core::AgentId::new(k.clone()) {
+                state.agents.insert(
+                    k.clone(),
+                    CoordinationAgentState {
+                        agent_id,
+                        lifecycle: *v,
+                    },
+                );
+            }
+        }
+        // message records omitted in FORGE-048 minimal checkpoint (tracker has no record map);
+        // message-transition boundary is still checkpointed.
+        let _ = delivery;
+        state.revision = *last_revision;
+        state.validate()?;
+        let cp = CoordinationCheckpointRecord::new(kind, state, now);
+        let expected = Some(*last_revision);
+        store.save_checkpoint_and_state(&cp, expected)?;
+        *last_revision = cp.state.revision;
+        Ok(())
     }
 
     pub async fn run(
@@ -118,6 +212,10 @@ impl<'a> SequentialCoordinator<'a> {
         let mut steps_executed: u32 = 0;
         let mut session_state = SessionLifecycle::Pending;
         let mut workflow_state = WorkflowLifecycle::Pending;
+        let coordination_id = Uuid::new_v4();
+        let mut checkpoint_rev: u64 = 0;
+        let mut agent_states: BTreeMap<String, AgentLifecycle> = BTreeMap::new();
+        let mut delivery = MessageDeliveryTracker::new();
 
         let finish = |ss: SessionLifecycle,
                       ws: WorkflowLifecycle,
@@ -143,6 +241,54 @@ impl<'a> SequentialCoordinator<'a> {
             }
         };
 
+        macro_rules! checkpoint_or_fail {
+            ($kind:expr, $ss:expr, $ws:expr, $agent_states:expr, $delivery:expr, $terminal:expr, $err:expr) => {
+                if let Err(e) = self.checkpoint(
+                    coordination_id,
+                    $kind,
+                    session,
+                    team,
+                    workflow,
+                    $ss,
+                    $ws,
+                    $agent_states,
+                    $delivery,
+                    &mut checkpoint_rev,
+                    $terminal,
+                    $err,
+                ) {
+                    // typed store error; apply defined transition (fail) and do not redispatch
+                    let mut t2 = transitions.clone();
+                    let ss2 = if $ss != SessionLifecycle::Failed
+                        && $ss != SessionLifecycle::Cancelled
+                        && $ss != SessionLifecycle::Completed
+                    {
+                        transition_session(&mut t2, $ss, SessionLifecycle::Failed)
+                    } else {
+                        $ss
+                    };
+                    let ws2 = if $ws != WorkflowLifecycle::Failed
+                        && $ws != WorkflowLifecycle::Cancelled
+                        && $ws != WorkflowLifecycle::Completed
+                    {
+                        transition_workflow(&mut t2, $ws, WorkflowLifecycle::Failed)
+                    } else {
+                        $ws
+                    };
+                    return finish(
+                        ss2,
+                        ws2,
+                        CoordinationTerminalState::Failed,
+                        Some(e.to_string()),
+                        t2,
+                        step_records.clone(),
+                        steps_executed,
+                        messages_emitted,
+                    );
+                }
+            };
+        }
+
         if let Err(e) = self.validate_config(session, workflow, team) {
             push_transition(
                 &mut transitions,
@@ -156,6 +302,15 @@ impl<'a> SequentialCoordinator<'a> {
                 workflow_state,
                 WorkflowLifecycle::Failed,
             );
+            checkpoint_or_fail!(
+                CoordinationCheckpointKind::Terminal,
+                SessionLifecycle::Failed,
+                WorkflowLifecycle::Failed,
+                &agent_states,
+                &delivery,
+                Some(CoordinationTerminalState::Failed),
+                Some("config_invalid")
+            );
             return finish(
                 SessionLifecycle::Failed,
                 WorkflowLifecycle::Failed,
@@ -168,10 +323,30 @@ impl<'a> SequentialCoordinator<'a> {
             );
         }
 
+        // session start checkpoint (before running transitions persistable point)
+        checkpoint_or_fail!(
+            CoordinationCheckpointKind::SessionStart,
+            session_state,
+            workflow_state,
+            &agent_states,
+            &delivery,
+            None,
+            None
+        );
+
         session_state =
             transition_session(&mut transitions, session_state, SessionLifecycle::Running);
         workflow_state =
             transition_workflow(&mut transitions, workflow_state, WorkflowLifecycle::Running);
+        checkpoint_or_fail!(
+            CoordinationCheckpointKind::SessionStart,
+            session_state,
+            workflow_state,
+            &agent_states,
+            &delivery,
+            None,
+            None
+        );
 
         let budget = session.budget;
         let deadline = started + Duration::from_millis(budget.timeout_ms);
@@ -184,6 +359,15 @@ impl<'a> SequentialCoordinator<'a> {
                     &mut transitions,
                     workflow_state,
                     WorkflowLifecycle::Failed,
+                );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::Deadlocked),
+                    Some("deadlock")
                 );
                 return finish(
                     session_state,
@@ -199,12 +383,10 @@ impl<'a> SequentialCoordinator<'a> {
         };
 
         let mut completed: BTreeSet<String> = BTreeSet::new();
-        let mut agent_states: BTreeMap<String, AgentLifecycle> = BTreeMap::new();
         for member in &team.members {
             agent_states.insert(member.agent_id.as_str().to_owned(), AgentLifecycle::Ready);
         }
         let mut inboxes: BTreeMap<String, Vec<forge_core::MessageEnvelope>> = BTreeMap::new();
-        let mut delivery = MessageDeliveryTracker::new();
         let mut progress_made = false;
 
         for step_id in &order {
@@ -218,6 +400,15 @@ impl<'a> SequentialCoordinator<'a> {
                     &mut transitions,
                     workflow_state,
                     WorkflowLifecycle::Cancelled,
+                );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::Cancelled),
+                    Some("cancelled")
                 );
                 return finish(
                     session_state,
@@ -237,6 +428,15 @@ impl<'a> SequentialCoordinator<'a> {
                     &mut transitions,
                     workflow_state,
                     WorkflowLifecycle::Failed,
+                );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::TimedOut),
+                    Some("timeout")
                 );
                 return finish(
                     session_state,
@@ -259,6 +459,15 @@ impl<'a> SequentialCoordinator<'a> {
                     &mut transitions,
                     workflow_state,
                     WorkflowLifecycle::Failed,
+                );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::BudgetExceeded),
+                    Some("max_steps")
                 );
                 return finish(
                     session_state,
@@ -309,6 +518,15 @@ impl<'a> SequentialCoordinator<'a> {
                     workflow_state,
                     WorkflowLifecycle::Failed,
                 );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::Deadlocked),
+                    Some("deadlock")
+                );
                 return finish(
                     session_state,
                     workflow_state,
@@ -335,6 +553,15 @@ impl<'a> SequentialCoordinator<'a> {
                         &mut transitions,
                         workflow_state,
                         WorkflowLifecycle::Failed,
+                    );
+                    checkpoint_or_fail!(
+                        CoordinationCheckpointKind::Terminal,
+                        session_state,
+                        workflow_state,
+                        &agent_states,
+                        &delivery,
+                        Some(CoordinationTerminalState::Failed),
+                        Some("resolve_agent_failed")
                     );
                     return finish(
                         session_state,
@@ -364,6 +591,17 @@ impl<'a> SequentialCoordinator<'a> {
                 );
             }
 
+            // checkpoint: step assignment (before dispatch)
+            checkpoint_or_fail!(
+                CoordinationCheckpointKind::StepAssignment,
+                session_state,
+                workflow_state,
+                &agent_states,
+                &delivery,
+                None,
+                None
+            );
+
             let input = AgentStepInput {
                 session_id: session.id.clone(),
                 step_id: step.id.as_str().to_owned(),
@@ -381,6 +619,15 @@ impl<'a> SequentialCoordinator<'a> {
                     &mut transitions,
                     workflow_state,
                     WorkflowLifecycle::Failed,
+                );
+                checkpoint_or_fail!(
+                    CoordinationCheckpointKind::Terminal,
+                    session_state,
+                    workflow_state,
+                    &agent_states,
+                    &delivery,
+                    Some(CoordinationTerminalState::TimedOut),
+                    Some("timeout")
                 );
                 return finish(
                     session_state,
@@ -474,6 +721,17 @@ impl<'a> SequentialCoordinator<'a> {
                             to: format!("{:?}", t.to),
                         });
                     }
+                    if !delivery_outcome.transitions.is_empty() {
+                        checkpoint_or_fail!(
+                            CoordinationCheckpointKind::MessageTransition,
+                            session_state,
+                            workflow_state,
+                            &agent_states,
+                            &delivery,
+                            None,
+                            None
+                        );
+                    }
                     if delivery_outcome.failed {
                         mark_agent_ready(&mut transitions, &mut agent_states, &agent_key);
                         session_state = transition_session(
@@ -485,6 +743,15 @@ impl<'a> SequentialCoordinator<'a> {
                             &mut transitions,
                             workflow_state,
                             WorkflowLifecycle::Failed,
+                        );
+                        checkpoint_or_fail!(
+                            CoordinationCheckpointKind::MessageTransition,
+                            session_state,
+                            workflow_state,
+                            &agent_states,
+                            &delivery,
+                            Some(CoordinationTerminalState::Failed),
+                            Some("message_delivery_failed")
                         );
                         return finish(
                             session_state,
@@ -577,6 +844,15 @@ impl<'a> SequentialCoordinator<'a> {
                                 workflow_state,
                                 WorkflowLifecycle::Cancelled,
                             );
+                            checkpoint_or_fail!(
+                                CoordinationCheckpointKind::Terminal,
+                                session_state,
+                                workflow_state,
+                                &agent_states,
+                                &delivery,
+                                Some(CoordinationTerminalState::Cancelled),
+                                Some("cancelled")
+                            );
                             return finish(
                                 session_state,
                                 workflow_state,
@@ -598,6 +874,15 @@ impl<'a> SequentialCoordinator<'a> {
                                 &mut transitions,
                                 workflow_state,
                                 WorkflowLifecycle::Failed,
+                            );
+                            checkpoint_or_fail!(
+                                CoordinationCheckpointKind::Terminal,
+                                session_state,
+                                workflow_state,
+                                &agent_states,
+                                &delivery,
+                                Some(CoordinationTerminalState::TimedOut),
+                                Some("timeout")
                             );
                             return finish(
                                 session_state,
@@ -621,6 +906,15 @@ impl<'a> SequentialCoordinator<'a> {
                                 workflow_state,
                                 WorkflowLifecycle::Failed,
                             );
+                            checkpoint_or_fail!(
+                                CoordinationCheckpointKind::Terminal,
+                                session_state,
+                                workflow_state,
+                                &agent_states,
+                                &delivery,
+                                Some(CoordinationTerminalState::Failed),
+                                Some("agent_error")
+                            );
                             return finish(
                                 session_state,
                                 workflow_state,
@@ -642,6 +936,15 @@ impl<'a> SequentialCoordinator<'a> {
                 transition_session(&mut transitions, session_state, SessionLifecycle::Failed);
             workflow_state =
                 transition_workflow(&mut transitions, workflow_state, WorkflowLifecycle::Failed);
+            checkpoint_or_fail!(
+                CoordinationCheckpointKind::Terminal,
+                session_state,
+                workflow_state,
+                &agent_states,
+                &delivery,
+                Some(CoordinationTerminalState::Deadlocked),
+                Some("no_progress")
+            );
             return finish(
                 session_state,
                 workflow_state,
@@ -660,6 +963,15 @@ impl<'a> SequentialCoordinator<'a> {
             &mut transitions,
             workflow_state,
             WorkflowLifecycle::Completed,
+        );
+        checkpoint_or_fail!(
+            CoordinationCheckpointKind::Terminal,
+            session_state,
+            workflow_state,
+            &agent_states,
+            &delivery,
+            Some(CoordinationTerminalState::Completed),
+            None
         );
         finish(
             session_state,
@@ -1273,5 +1585,390 @@ mod tests {
             .run(&session(), &wf, &team(), "goal", &CancellationToken::new())
             .await;
         assert_eq!(report.terminal_state, CoordinationTerminalState::Deadlocked);
+    }
+
+    #[derive(Debug)]
+    struct FailingCheckpointStore {
+        inner: crate::coordination_store::FsCoordinationStateStore,
+        fail_on: crate::coordination_store::CoordinationCheckpointKind,
+        fail_after: std::sync::Mutex<usize>,
+        seen: std::sync::Mutex<usize>,
+    }
+
+    impl crate::coordination_state::CoordinationStateStore for FailingCheckpointStore {
+        fn save_state(
+            &self,
+            expected_revision: Option<u64>,
+            state: &crate::coordination_state::CoordinationState,
+        ) -> Result<(), crate::coordination_state::CoordinationStateStoreError> {
+            self.inner.save_state(expected_revision, state)
+        }
+        fn load_state(
+            &self,
+            coordination_id: uuid::Uuid,
+        ) -> Result<
+            crate::coordination_state::CoordinationState,
+            crate::coordination_state::CoordinationStateStoreError,
+        > {
+            self.inner.load_state(coordination_id)
+        }
+        fn list_states(
+            &self,
+        ) -> Result<
+            Vec<crate::coordination_state::CoordinationState>,
+            crate::coordination_state::CoordinationStateStoreError,
+        > {
+            self.inner.list_states()
+        }
+    }
+
+    impl crate::coordination_store::CoordinationCheckpointStore for FailingCheckpointStore {
+        fn save_checkpoint(
+            &self,
+            checkpoint: &crate::coordination_store::CoordinationCheckpointRecord,
+        ) -> Result<(), crate::coordination_state::CoordinationStateStoreError> {
+            if checkpoint.kind == self.fail_on {
+                return Err(
+                    crate::coordination_state::CoordinationStateStoreError::InvalidLayout(
+                        "injected checkpoint failure".into(),
+                    ),
+                );
+            }
+            self.inner.save_checkpoint(checkpoint)
+        }
+        fn load_checkpoint(
+            &self,
+            coordination_id: uuid::Uuid,
+            checkpoint_id: uuid::Uuid,
+        ) -> Result<
+            crate::coordination_store::CoordinationCheckpointRecord,
+            crate::coordination_state::CoordinationStateStoreError,
+        > {
+            self.inner.load_checkpoint(coordination_id, checkpoint_id)
+        }
+        fn list_checkpoints(
+            &self,
+            coordination_id: uuid::Uuid,
+        ) -> Result<
+            Vec<crate::coordination_store::CoordinationCheckpointRecord>,
+            crate::coordination_state::CoordinationStateStoreError,
+        > {
+            self.inner.list_checkpoints(coordination_id)
+        }
+        fn save_checkpoint_and_state(
+            &self,
+            checkpoint: &crate::coordination_store::CoordinationCheckpointRecord,
+            expected_state_revision: Option<u64>,
+        ) -> Result<(), crate::coordination_state::CoordinationStateStoreError> {
+            if checkpoint.kind == self.fail_on {
+                let mut seen = self.seen.lock().unwrap();
+                *seen += 1;
+                let after = *self.fail_after.lock().unwrap();
+                if *seen > after {
+                    return Err(
+                        crate::coordination_state::CoordinationStateStoreError::InvalidLayout(
+                            "injected checkpoint failure".into(),
+                        ),
+                    );
+                }
+            }
+            self.inner
+                .save_checkpoint_and_state(checkpoint, expected_state_revision)
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpointing_is_opt_in_and_persists_boundaries() {
+        let workflow = WorkflowSpec {
+            id: WorkflowId::new("wf-1").unwrap(),
+            name: "w".into(),
+            steps: vec![
+                WorkflowStep {
+                    id: WorkflowStepId::new("s1").unwrap(),
+                    name: "s1".into(),
+                    assignment: StepAssignment {
+                        role: AgentRole::new("planner").unwrap(),
+                        agent_id: Some(AgentId::new("agent-a").unwrap()),
+                    },
+                    depends_on: vec![],
+                },
+                WorkflowStep {
+                    id: WorkflowStepId::new("s2").unwrap(),
+                    name: "s2".into(),
+                    assignment: StepAssignment {
+                        role: AgentRole::new("executor").unwrap(),
+                        agent_id: Some(AgentId::new("agent-b").unwrap()),
+                    },
+                    depends_on: vec![WorkflowStepId::new("s1").unwrap()],
+                },
+            ],
+            description: None,
+        };
+        let team = TeamSpec {
+            id: TeamId::new("team-1").unwrap(),
+            name: "t".into(),
+            members: vec![
+                TeamMember {
+                    agent_id: AgentId::new("agent-a").unwrap(),
+                    role: AgentRole::new("planner").unwrap(),
+                },
+                TeamMember {
+                    agent_id: AgentId::new("agent-b").unwrap(),
+                    role: AgentRole::new("executor").unwrap(),
+                },
+            ],
+            description: None,
+        };
+        let session = SessionSpec {
+            id: SessionId::new("sess-cp").unwrap(),
+            team_id: TeamId::new("team-1").unwrap(),
+            workflow_id: WorkflowId::new("wf-1").unwrap(),
+            mode: CoordinationMode::SequentialHandoff,
+            budget: CoordinationBudget {
+                max_steps: 10,
+                max_messages: 10,
+                timeout_ms: 5_000,
+            },
+            name: "s".into(),
+            description: None,
+        };
+        let mut reg = AgentRegistry::new();
+        reg.register_arc(Arc::new(TestAgent::new(
+            "agent-a",
+            "planner",
+            Behavior::Complete("a"),
+        )))
+        .unwrap();
+        reg.register_arc(Arc::new(TestAgent::new(
+            "agent-b",
+            "executor",
+            Behavior::Complete("b"),
+        )))
+        .unwrap();
+        let coord = SequentialCoordinator::new(&reg);
+        let report = coord
+            .run(
+                &session,
+                &workflow,
+                &team,
+                "goal",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.terminal_state, CoordinationTerminalState::Completed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::coordination_store::FsCoordinationStateStore::new(dir.path());
+        let coord = SequentialCoordinator::new(&reg).with_checkpoint_store(&store);
+        let report = coord
+            .run(
+                &session,
+                &workflow,
+                &team,
+                "goal",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.terminal_state, CoordinationTerminalState::Completed);
+        let states = (&store as &dyn crate::coordination_state::CoordinationStateStore)
+            .list_states()
+            .unwrap();
+        assert_eq!(states.len(), 1);
+        let cps = (&store as &dyn crate::coordination_store::CoordinationCheckpointStore)
+            .list_checkpoints(states[0].coordination_id)
+            .unwrap();
+        assert!(
+            cps.iter()
+                .any(|c| c.kind
+                    == crate::coordination_store::CoordinationCheckpointKind::SessionStart)
+        );
+        assert!(cps.iter().any(
+            |c| c.kind == crate::coordination_store::CoordinationCheckpointKind::StepAssignment
+        ));
+        assert!(
+            cps.iter()
+                .any(|c| c.kind == crate::coordination_store::CoordinationCheckpointKind::Terminal)
+        );
+        let terminal = cps
+            .iter()
+            .find(|c| c.kind == crate::coordination_store::CoordinationCheckpointKind::Terminal)
+            .unwrap();
+        assert_eq!(
+            terminal.state.session_lifecycle,
+            forge_core::SessionLifecycle::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_write_failure_at_session_start_returns_typed_error() {
+        let (workflow, team, session) = {
+            let workflow = WorkflowSpec {
+                id: WorkflowId::new("wf-1").unwrap(),
+                name: "w".into(),
+                steps: vec![WorkflowStep {
+                    id: WorkflowStepId::new("s1").unwrap(),
+                    name: "s1".into(),
+                    assignment: StepAssignment {
+                        role: AgentRole::new("planner").unwrap(),
+                        agent_id: Some(AgentId::new("agent-a").unwrap()),
+                    },
+                    depends_on: vec![],
+                }],
+                description: None,
+            };
+            let team = TeamSpec {
+                id: TeamId::new("team-1").unwrap(),
+                name: "t".into(),
+                members: vec![TeamMember {
+                    agent_id: AgentId::new("agent-a").unwrap(),
+                    role: AgentRole::new("planner").unwrap(),
+                }],
+                description: None,
+            };
+            let session = SessionSpec {
+                id: SessionId::new("sess-cp-start").unwrap(),
+                name: "s".into(),
+                team_id: TeamId::new("team-1").unwrap(),
+                workflow_id: WorkflowId::new("wf-1").unwrap(),
+                mode: CoordinationMode::SequentialHandoff,
+                budget: CoordinationBudget {
+                    max_steps: 10,
+                    max_messages: 10,
+                    timeout_ms: 5_000,
+                },
+                description: None,
+            };
+            (workflow, team, session)
+        };
+        let mut reg = AgentRegistry::new();
+        reg.register_arc(Arc::new(TestAgent::new(
+            "agent-a",
+            "planner",
+            Behavior::Complete("a"),
+        )))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FailingCheckpointStore {
+            inner: crate::coordination_store::FsCoordinationStateStore::new(dir.path()),
+            fail_on: crate::coordination_store::CoordinationCheckpointKind::SessionStart,
+            fail_after: std::sync::Mutex::new(0),
+            seen: std::sync::Mutex::new(0),
+        };
+        let coord = SequentialCoordinator::new(&reg).with_checkpoint_store(&store);
+        let report = coord
+            .run(
+                &session,
+                &workflow,
+                &team,
+                "goal",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.terminal_state, CoordinationTerminalState::Failed);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("checkpoint store error")
+        );
+        assert_eq!(report.steps_executed, 0); // no dispatch happened
+    }
+
+    #[tokio::test]
+    async fn checkpoint_write_failure_returns_typed_error_and_no_side_effect_redispatch() {
+        let workflow = WorkflowSpec {
+            id: WorkflowId::new("wf-1").unwrap(),
+            name: "w".into(),
+            steps: vec![
+                WorkflowStep {
+                    id: WorkflowStepId::new("s1").unwrap(),
+                    name: "s1".into(),
+                    assignment: StepAssignment {
+                        role: AgentRole::new("planner").unwrap(),
+                        agent_id: Some(AgentId::new("agent-a").unwrap()),
+                    },
+                    depends_on: vec![],
+                },
+                WorkflowStep {
+                    id: WorkflowStepId::new("s2").unwrap(),
+                    name: "s2".into(),
+                    assignment: StepAssignment {
+                        role: AgentRole::new("executor").unwrap(),
+                        agent_id: Some(AgentId::new("agent-b").unwrap()),
+                    },
+                    depends_on: vec![WorkflowStepId::new("s1").unwrap()],
+                },
+            ],
+            description: None,
+        };
+        let team = TeamSpec {
+            id: TeamId::new("team-1").unwrap(),
+            name: "t".into(),
+            members: vec![
+                TeamMember {
+                    agent_id: AgentId::new("agent-a").unwrap(),
+                    role: AgentRole::new("planner").unwrap(),
+                },
+                TeamMember {
+                    agent_id: AgentId::new("agent-b").unwrap(),
+                    role: AgentRole::new("executor").unwrap(),
+                },
+            ],
+            description: None,
+        };
+        let session = SessionSpec {
+            id: SessionId::new("sess-cp").unwrap(),
+            team_id: TeamId::new("team-1").unwrap(),
+            workflow_id: WorkflowId::new("wf-1").unwrap(),
+            mode: CoordinationMode::SequentialHandoff,
+            budget: CoordinationBudget {
+                max_steps: 10,
+                max_messages: 10,
+                timeout_ms: 5_000,
+            },
+            name: "s".into(),
+            description: None,
+        };
+        let mut reg = AgentRegistry::new();
+        reg.register_arc(Arc::new(TestAgent::new(
+            "agent-a",
+            "planner",
+            Behavior::Complete("a"),
+        )))
+        .unwrap();
+        reg.register_arc(Arc::new(TestAgent::new(
+            "agent-b",
+            "executor",
+            Behavior::Complete("b"),
+        )))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FailingCheckpointStore {
+            inner: crate::coordination_store::FsCoordinationStateStore::new(dir.path()),
+            fail_on: crate::coordination_store::CoordinationCheckpointKind::StepAssignment,
+            fail_after: std::sync::Mutex::new(1), // fail on 2nd assignment (before step 2 dispatch)
+            seen: std::sync::Mutex::new(0),
+        };
+        let coord = SequentialCoordinator::new(&reg).with_checkpoint_store(&store);
+        let report = coord
+            .run(
+                &session,
+                &workflow,
+                &team,
+                "goal",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.terminal_state, CoordinationTerminalState::Failed);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("checkpoint store error")
+        );
+        // first agent completed once before failing on next assignment checkpoint; no redispatch
+        assert_eq!(report.steps_executed, 1);
     }
 }

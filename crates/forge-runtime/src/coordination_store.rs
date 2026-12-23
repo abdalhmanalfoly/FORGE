@@ -38,6 +38,7 @@ pub enum CoordinationCheckpointKind {
     MessageTransition,
     ChildLinkage,
     Hitl,
+    Blocked,
     Terminal,
     Recovery,
     Manual,
