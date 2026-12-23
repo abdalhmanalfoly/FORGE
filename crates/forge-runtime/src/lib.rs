@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
+pub mod coordination_state;
 pub mod coordinator;
 pub mod engine;
 pub mod events;
@@ -41,6 +42,10 @@ pub use agent_registry::{AgentRegistry, AgentRegistryError};
 pub use capabilities::{
     IdempotencyClass, IdempotencyDecision, IdempotencyKey, IdempotencyLedger, ToolCapabilities,
     ToolMetadata,
+};
+pub use coordination_state::{
+    COORDINATION_STATE_VERSION, CoordinationAgentState, CoordinationMessageState,
+    CoordinationState, CoordinationStateError, CoordinationStateStore, CoordinationStateStoreError,
 };
 pub use coordinator::{
     CoordinationReport, CoordinationTerminalState, CoordinatorError, SequentialCoordinator,
