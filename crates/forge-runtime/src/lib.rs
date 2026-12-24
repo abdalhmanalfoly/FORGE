@@ -21,6 +21,7 @@ pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
 pub mod coordination_linkage;
+pub mod coordination_recovery;
 pub mod coordination_replay;
 pub mod coordination_state;
 pub mod coordination_store;
@@ -51,6 +52,13 @@ pub use capabilities::{
 pub use coordination_linkage::{
     ChildDispatchState, ChildExecutionLinkRecord, ChildExecutionStatusRef,
     CrossStoreLinkageProtocol, LINK_SCHEMA_VERSION, LinkageError, LinkageOutcome,
+};
+pub use coordination_recovery::{
+    CoordinationRecoveryDecision, CoordinationRecoveryDecisionKind, CoordinationRecoveryError,
+    CoordinationRecoveryInput, CoordinationRecoveryOptions, CoordinationRecoveryPlan,
+    CoordinationRecoveryProtocol, ManualResolution, ManualResolutionKind,
+    RECOVERY_RESOLUTION_SCHEMA_VERSION, coordination_recovery_plan_json,
+    render_coordination_recovery_plan_text,
 };
 pub use coordination_replay::{
     CoordinationIntegrityIssue, CoordinationIntegrityReport, CoordinationReplayError,
