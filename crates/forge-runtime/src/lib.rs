@@ -30,6 +30,7 @@ pub mod executor;
 pub mod history;
 pub mod hitl;
 pub mod integrity;
+pub mod lease;
 pub mod message_delivery;
 pub mod recovery;
 pub mod refs;
@@ -53,6 +54,7 @@ pub use coordination_linkage::{
 pub use coordination_state::{
     COORDINATION_STATE_VERSION, CoordinationAgentState, CoordinationMessageState,
     CoordinationState, CoordinationStateError, CoordinationStateStore, CoordinationStateStoreError,
+    CoordinatorLease, CoordinatorLeaseStore, LEASE_SCHEMA_VERSION, LeaseError, LeaseStatus,
 };
 pub use coordination_store::{
     CoordinationCheckpointKind, CoordinationCheckpointRecord, CoordinationCheckpointRestoreOptions,
@@ -73,6 +75,7 @@ pub use hitl::{
 pub use integrity::{
     IntegrityIssue, IntegrityReport, MigrationError, migrate_state_json, verify_execution,
 };
+pub use lease::{CoordinatorMode, LeaseConfig, LeaseGuard, LeaseProtocol, TakeoverOutcome};
 pub use recovery::{
     RecoveryAction, RecoveryDecision, RecoveryError, RecoveryOptions, RecoveryPlan, plan_recovery,
     recovery_summary_json, recovery_summary_text,

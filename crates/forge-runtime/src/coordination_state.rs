@@ -211,6 +211,103 @@ impl CoordinationState {
     }
 }
 
+pub const LEASE_SCHEMA_VERSION: u32 = 1;
+
+/// Coordinator lease status (FORGE-060). Redacted metadata only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseStatus {
+    Active,
+    Draining,
+}
+
+/// Single-active-coordinator lease for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorLease {
+    pub schema_version: u32,
+    pub session_id: SessionId,
+    pub owner_id: Uuid,
+    pub lease_epoch: u64,
+    pub acquired_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub last_heartbeat_unix_ms: u64,
+    pub status: LeaseStatus,
+}
+
+impl CoordinatorLease {
+    pub fn is_active_at(&self, now_unix_ms: u64) -> bool {
+        self.status == LeaseStatus::Active && now_unix_ms < self.expires_at_unix_ms
+    }
+
+    pub fn validate(&self) -> Result<(), CoordinationStateError> {
+        if self.schema_version != LEASE_SCHEMA_VERSION {
+            return Err(CoordinationStateError::UnsupportedVersion {
+                found: self.schema_version,
+                supported: LEASE_SCHEMA_VERSION,
+            });
+        }
+        if self.owner_id.is_nil() || self.lease_epoch == 0 {
+            return Err(CoordinationStateError::Invalid(
+                "lease owner_id must not be nil and lease_epoch must be >= 1".into(),
+            ));
+        }
+        if self.expires_at_unix_ms <= self.acquired_at_unix_ms
+            || self.last_heartbeat_unix_ms < self.acquired_at_unix_ms
+            || self.last_heartbeat_unix_ms > self.expires_at_unix_ms
+        {
+            return Err(CoordinationStateError::Invalid(
+                "invalid lease timestamp ordering".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum LeaseError {
+    #[error("coordination store error: {0}")]
+    Store(#[from] CoordinationStateStoreError),
+    #[error("coordination state error: {0}")]
+    State(#[from] CoordinationStateError),
+    #[error("invalid lease configuration/record: {0}")]
+    Invalid(String),
+    #[error(
+        "coordinator fenced: expected owner {expected_owner} epoch {expected_epoch}, found owner {found_owner:?} epoch {found_epoch:?}"
+    )]
+    Fenced {
+        expected_owner: Uuid,
+        expected_epoch: u64,
+        found_owner: Option<Uuid>,
+        found_epoch: Option<u64>,
+    },
+    #[error("coordinator lease expired")]
+    LeaseExpired,
+    #[error("coordinator lease is still active; takeover requires expiry")]
+    LeaseStillActive,
+}
+
+/// Atomic lease CAS operations. Implementations must use store-level locking.
+pub trait CoordinatorLeaseStore: Send + Sync {
+    fn load_lease(&self, session_id: &SessionId) -> Result<Option<CoordinatorLease>, LeaseError>;
+    fn acquire_lease(
+        &self,
+        session_id: &SessionId,
+        owner_id: Uuid,
+        lease_epoch: u64,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<CoordinatorLease, LeaseError>;
+    fn renew_lease(
+        &self,
+        session_id: &SessionId,
+        owner_id: Uuid,
+        lease_epoch: u64,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<CoordinatorLease, LeaseError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

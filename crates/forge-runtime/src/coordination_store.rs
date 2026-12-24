@@ -4,6 +4,7 @@
 //! advisory file lock, revision conflict detection, immutable checkpoint IDs.
 //! Stores redacted coordination state only.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,9 +14,12 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use forge_core::SessionId;
+
 use crate::coordination_state::{
     COORDINATION_STATE_VERSION, CoordinationState, CoordinationStateError, CoordinationStateStore,
-    CoordinationStateStoreError,
+    CoordinationStateStoreError, CoordinatorLease, CoordinatorLeaseStore, LEASE_SCHEMA_VERSION,
+    LeaseError, LeaseStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +180,11 @@ impl FsCoordinationStateStore {
     fn lock_path(&self, id: Uuid) -> PathBuf {
         self.coordination_dir(id).join(".lock")
     }
+    /// Single leases file avoids deriving filesystem paths from untrusted
+    /// session identifiers (path separators, `..`, Windows-invalid characters).
+    fn lease_path(&self) -> PathBuf {
+        self.root.join("leases").join("leases.json")
+    }
 
     fn ensure_dirs(&self, id: Uuid) -> Result<(), CoordinationStateStoreError> {
         let checkpoints = self.checkpoints_dir(id);
@@ -209,6 +218,61 @@ impl FsCoordinationStateStore {
         let result = f();
         let _ = FileExt::unlock(&file);
         result
+    }
+
+    fn with_lease_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, LeaseError>,
+    ) -> Result<T, LeaseError> {
+        let dir = self.root.join("leases");
+        fs::create_dir_all(&dir).map_err(|source| CoordinationStateStoreError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let lock_path = dir.join(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| CoordinationStateStoreError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        FileExt::lock_exclusive(&file).map_err(|source| CoordinationStateStoreError::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+        let result = f();
+        let _ = FileExt::unlock(&file);
+        result
+    }
+
+    fn read_leases(&self) -> Result<BTreeMap<String, CoordinatorLease>, LeaseError> {
+        let path = self.lease_path();
+        let leases: BTreeMap<String, CoordinatorLease> = match self.read_json(&path) {
+            Ok(map) => map,
+            Err(CoordinationStateStoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(BTreeMap::new());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for (key, lease) in &leases {
+            lease.validate()?;
+            if key != lease.session_id.as_str() {
+                return Err(LeaseError::Invalid(
+                    "lease map key does not match lease session_id".into(),
+                ));
+            }
+        }
+        Ok(leases)
+    }
+
+    fn read_lease(&self, session_id: &SessionId) -> Result<Option<CoordinatorLease>, LeaseError> {
+        Ok(self.read_leases()?.get(session_id.as_str()).cloned())
     }
 
     fn atomic_write_json<T: Serialize>(
@@ -478,6 +542,97 @@ impl CoordinationStateStore for FsCoordinationStateStore {
                 .cmp(&b.coordination_id.to_string())
         });
         Ok(out)
+    }
+}
+
+impl CoordinatorLeaseStore for FsCoordinationStateStore {
+    fn load_lease(&self, session_id: &SessionId) -> Result<Option<CoordinatorLease>, LeaseError> {
+        self.with_lease_lock(|| self.read_lease(session_id))
+    }
+
+    fn acquire_lease(
+        &self,
+        session_id: &SessionId,
+        owner_id: Uuid,
+        lease_epoch: u64,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<CoordinatorLease, LeaseError> {
+        if owner_id.is_nil() || lease_epoch == 0 || ttl_ms == 0 {
+            return Err(LeaseError::Invalid("invalid lease parameters".into()));
+        }
+        self.with_lease_lock(|| {
+            let mut leases = self.read_leases()?;
+            if let Some(cur) = leases.get(session_id.as_str()) {
+                if cur.is_active_at(now_unix_ms) {
+                    return Err(LeaseError::LeaseStillActive);
+                }
+                if lease_epoch != cur.lease_epoch.saturating_add(1) {
+                    return Err(LeaseError::Invalid(
+                        "lease epoch must increment by one".into(),
+                    ));
+                }
+            } else if lease_epoch != 1 {
+                return Err(LeaseError::Invalid("initial lease epoch must be 1".into()));
+            }
+            let lease = CoordinatorLease {
+                schema_version: LEASE_SCHEMA_VERSION,
+                session_id: session_id.clone(),
+                owner_id,
+                lease_epoch,
+                acquired_at_unix_ms: now_unix_ms,
+                expires_at_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                last_heartbeat_unix_ms: now_unix_ms,
+                status: LeaseStatus::Active,
+            };
+            lease.validate()?;
+            leases.insert(session_id.as_str().to_owned(), lease.clone());
+            self.atomic_write_json(&self.lease_path(), &leases)?;
+            Ok(lease)
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        session_id: &SessionId,
+        owner_id: Uuid,
+        lease_epoch: u64,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<CoordinatorLease, LeaseError> {
+        if owner_id.is_nil() || lease_epoch == 0 || ttl_ms == 0 {
+            return Err(LeaseError::Invalid("invalid lease parameters".into()));
+        }
+        self.with_lease_lock(|| {
+            let mut leases = self.read_leases()?;
+            let Some(cur) = leases.get(session_id.as_str()).cloned() else {
+                return Err(LeaseError::Fenced {
+                    expected_owner: owner_id,
+                    expected_epoch: lease_epoch,
+                    found_owner: None,
+                    found_epoch: None,
+                });
+            };
+            if cur.owner_id != owner_id || cur.lease_epoch != lease_epoch {
+                return Err(LeaseError::Fenced {
+                    expected_owner: owner_id,
+                    expected_epoch: lease_epoch,
+                    found_owner: Some(cur.owner_id),
+                    found_epoch: Some(cur.lease_epoch),
+                });
+            }
+            if !cur.is_active_at(now_unix_ms) {
+                return Err(LeaseError::LeaseExpired);
+            }
+            let mut renewed = cur;
+            renewed.last_heartbeat_unix_ms = now_unix_ms;
+            renewed.expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
+            renewed.status = LeaseStatus::Active;
+            renewed.validate()?;
+            leases.insert(session_id.as_str().to_owned(), renewed.clone());
+            self.atomic_write_json(&self.lease_path(), &leases)?;
+            Ok(renewed)
+        })
     }
 }
 
