@@ -21,6 +21,7 @@ pub mod agent;
 pub mod agent_registry;
 pub mod capabilities;
 pub mod coordination_linkage;
+pub mod coordination_replay;
 pub mod coordination_state;
 pub mod coordination_store;
 pub mod coordinator;
@@ -50,6 +51,13 @@ pub use capabilities::{
 pub use coordination_linkage::{
     ChildDispatchState, ChildExecutionLinkRecord, ChildExecutionStatusRef,
     CrossStoreLinkageProtocol, LINK_SCHEMA_VERSION, LinkageError, LinkageOutcome,
+};
+pub use coordination_replay::{
+    CoordinationIntegrityIssue, CoordinationIntegrityReport, CoordinationReplayError,
+    CoordinationReplayFrame, CoordinationReplayMessage, CoordinationReplaySummary,
+    CoordinationReplayTimeline, build_coordination_timeline, coordination_integrity_json,
+    coordination_timeline_json, render_coordination_timeline_text, summarize_coordination_timeline,
+    verify_coordination, verify_coordination_with_execution_store,
 };
 pub use coordination_state::{
     COORDINATION_STATE_VERSION, CoordinationAgentState, CoordinationMessageState,
